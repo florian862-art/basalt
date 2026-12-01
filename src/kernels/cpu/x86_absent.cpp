@@ -37,6 +37,7 @@ bool iq4nl256_fits(int) noexcept { return false; }
 bool nvfp4_512_fits(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
 bool kq256_supported(int) noexcept { return false; }
+bool kq256_kquant(int) noexcept { return false; }
 
 // ---- the kernels: never reached ----
 void quantize_q8_K_avx512(const float*, void*, int64_t) { absent("quantize_q8_K_avx512"); }
@@ -86,7 +87,8 @@ void nvfp4_256_down_rows(const uint8_t*, size_t, int, float, const void* const*,
     absent("nvfp4_256_down_rows");
 }
 
-void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+void kq256_gu_rows(int, int, const uint8_t*, size_t, size_t, size_t, int, const SwiGlu&, const void* const*, int,
+                   float* const*, int, int) {
     absent("kq256_gu_rows");
 }
 void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq256_rows"); }

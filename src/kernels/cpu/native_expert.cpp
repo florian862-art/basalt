@@ -340,6 +340,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     static const bool cpu512 = avx512;
     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
     const bool soft = f.gate_softcap > 0.f;
+    // K-quants (Q4_K, Q5_K, Q6_K) on AVX2: multi-token unpack + precomputed activation helpers, bit-exact per token to
+    // ggml-cpu's AVX2 vec_dot, with full SwiGLU/clamp/softcap/GELU support (covers uniform and mixed gate/up layers).
+    // Q6_K wins even at nt == 1 (precomputed 32*q8 sums); Q4_K/Q5_K switch in at nt >= 2 to amortize block unpack.
+    if (!avx512 && avx2 && f.tail == 0 && kq256_kquant(f.gu_type) && kq256_kquant(f.up_type) &&
+        (nt >= 2 || (f.gu_type == GGML_TYPE_Q6_K && f.up_type == GGML_TYPE_Q6_K))) {
+        kq256_gu_rows(f.gu_type, f.up_type, blob, f.gu_row, f.up_off, f.up_row, (int) f.n_embd, glu_of(f), act, nt, ff,
+                      r0, r1);
+        return;
+    }
     if (f.up_type != f.gu_type) {   // gate and up of two types: each half on its type's row kernel
         if (f.swiglu_limit <= 0.f && f.tail == 0 && !soft) {
             if (avx512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
@@ -431,6 +440,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
+    // K-quants (Q4_K, Q5_K, Q6_K) on AVX2: bit-exact multi-token down projection (Q6_K at nt >= 1, Q4_K/Q5_K at nt >= 2).
+    if (!cpu_avx512_ok() && cpu_avx2_ok() && !f.tail && kq256_kquant(f.d_type) &&
+        (nt >= 2 || f.d_type == GGML_TYPE_Q6_K)) {
+        kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     // Larger Q5_1 groups amortize the shared unpack; small groups keep the per-token dot.
     if (f.d_type == GGML_TYPE_Q5_1 && nt >= 3 && cpu_avx2_ok()) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
