@@ -138,6 +138,10 @@ struct CommonOptions {
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).
     bool vision = false;
+    /// Opt-in recurrent core loop adapter (qwen4exp .safetensors / deepseek41 sushi-dsv41-loop-v1 dir).
+    std::string loop_adapter;              ///< --loop-adapter FILE|DIR
+    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
     /// --vision (not --vision-external): the image encoder runs in this process on the model's GPU.  It reads the
     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
     /// expert-cache slots, encodes in them and refills them.

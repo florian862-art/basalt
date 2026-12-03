@@ -17,6 +17,7 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/session.hpp"
 
 #include <cuda_runtime.h>
@@ -111,7 +112,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 
 }  // namespace
 
+DsModel::DsModel() = default;
+
 DsModel::~DsModel() {
+    loop_adapter_.reset();
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -288,6 +292,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     return s;
 }
 
+bool DsModel::loop_active() const { return loop_adapter_ && loop_adapter_->active(); }
+
 prefillp::Dims DsModel::prompt_dims() const {
     const Geometry& g = pack_.geo;
     prefillp::Dims d;
@@ -302,6 +308,13 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
+    if (loop_active()) {
+        const uint64_t n = (uint64_t) g.n_embd;
+        const bool need_prev = loop_adapter_->passes() >= 2 && loop_adapter_->cd_omega() != 0.0f;
+        // anchor [4, n], optional LoopCD prev [4, n], anchor pre_lag [hc_coef], plus entry_apply scratch [3*4*n + 4 + 4*r]
+        const uint64_t entry_f = 3ull * 4ull * n + 4ull + 4ull * (uint64_t) std::max(loop_adapter_->entry_rank(), 1);
+        d.loop_extra_token_bytes = 4ull * ((need_prev ? 8ull : 4ull) * n + (uint64_t) d.hc_coef + entry_f);
+    }
     return d;
 }
 
@@ -448,6 +461,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         } else
             basalt::log::warn("basalt deepseek41", "the drafter's bytes cannot be counted: %s", derr.c_str());
     }
+    head_side += loop_plan_bytes_;
     s.fixed = {kSplitPromptFloor + ws_bytes + card0_side, kSplitPromptFloor + ws_bytes + head_side};
     split_room_.clear();
     uint64_t room_total = 0;
@@ -650,12 +664,44 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
+    loop_adapter_.reset();
+    loop_plan_bytes_ = 0;
+    std::unique_ptr<DsLoopBundleHost> loop_host;
+    int loop_run_passes = req.loop_passes > 0 ? req.loop_passes : 2;
+    if (!req.loop_adapter.empty()) {
+        loop_host = std::make_unique<DsLoopBundleHost>();
+        if (!ds41_loop_parse_host(req.loop_adapter, g.n_layers, *loop_host, err))
+            return {model::Status::Error, "deepseek41: " + err};
+        if (loop_host->hidden != g.n_embd || loop_host->hc_mult != 4)
+            return {model::Status::Error, "deepseek41: loop adapter geometry mismatch (hidden=" +
+                                              std::to_string(loop_host->hidden) + ", hc_mult=" +
+                                              std::to_string(loop_host->hc_mult) + ")"};
+        if (loop_host->core_start <= 0 || loop_host->core_end > g.n_layers || loop_host->core_start >= loop_host->core_end)
+            return {model::Status::Error, "deepseek41: loop adapter core range out of bounds"};
+        const uint64_t extra_rings = (uint64_t) std::max(0, loop_run_passes - 1) *
+                                     (uint64_t) (loop_host->core_end - loop_host->core_start) *
+                                     (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(fmt);
+        loop_plan_bytes_ = ds41_loop_host_weight_bytes(*loop_host) + extra_rings;
+    }
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
+    if (loop_host && (card_of(loop_host->core_start) != head_card() || card_of(g.n_layers - 1) != head_card()))
+        return {model::Status::Error, "deepseek41: loop adapter core [" + std::to_string(loop_host->core_start) + "," +
+                                          std::to_string(loop_host->core_end) + ") straddles split cut " +
+                                          std::to_string(cut_)};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (loop_host) {
+        core::OnDevice here(card_device(head_card()));
+        loop_adapter_ = std::make_unique<DsLoopAdapter>();
+        std::string summary;
+        if (!loop_adapter_->upload(*loop_host, loop_run_passes, req.loop_cd_omega, g.n_layers, summary, err))
+            return {model::Status::Error, "deepseek41: " + err};
+        basalt::log::info("basalt deepseek41", "loop adapter loaded on CUDA%d: %s", card_device(head_card()), summary.c_str());
+        loop_host.reset();
+    }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

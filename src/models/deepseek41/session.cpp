@@ -21,6 +21,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
@@ -212,6 +213,13 @@ public:
         if (card == head_) {   // the head and its draws stand on the card that runs the last layer
             ok = ok && buf(logits_, (size_t) g_.n_vocab * W) &&
                  buf(lp_buf_, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1));
+            if (ok && m_.loop_active()) {
+                const DsLoopAdapter& la = *m_.loop_adapter();
+                const size_t entry_f = 3 * 4 * n + 4 + 4 * (size_t) std::max(la.entry_rank(), 1);
+                ok = buf(loop_anchor_, 4 * n * W) && buf(loop_anchor_pre_, kHcCoef * W) &&
+                     buf(loop_entry_sc_, entry_f * W);
+                if (ok && la.passes() >= 2 && la.cd_omega() != 0.0f) ok = buf(loop_prev_, 4 * n * W);
+            }
         }
         const EngramInfo& en = m_.pack().engram;
         const size_t cols = (size_t) en.hash.n_cols() * 256;
@@ -1684,8 +1692,7 @@ private:
         ra.k = g_.n_used;
         ra.weight_scale = g_.weight_scale;
         std::string err;
-        for (int il = il_lo; il < il_hi; ++il) {
-            const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
+        const auto run_batch_layer = [&](int il, bool expand) -> bool {
             if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
                 hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
                 if (!hand_off_rows(R)) return false;
@@ -1778,7 +1785,62 @@ private:
                 }
             }
             if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+            return true;
+        };
+
+        if (!m_.loop_active() || il_hi <= m_.loop_adapter()->core_start()) {
+            for (int il = il_lo; il < il_hi; ++il) {
+                const bool expand = il > 0 && !(split_ && il == xcut_);
+                if (!run_batch_layer(il, expand)) return false;
+            }
+            return true;
         }
+
+        const DsLoopAdapter& la = *m_.loop_adapter();
+        const int cs = la.core_start(), ce = la.core_end(), n_passes = la.passes();
+        for (int il = il_lo; il < cs; ++il) {
+            const bool expand = il > 0 && !(split_ && il == xcut_);
+            if (!run_batch_layer(il, expand)) return false;
+        }
+        // Materialize prelude's last layer expansion into x_ before saving anchor.
+        hc_post(ffn_sum_, x2_, coef_f_[(cs - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        DS_CUDA(cudaMemcpyAsync(loop_anchor_, x_, (size_t) R * kHcMult * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        DS_CUDA(cudaMemcpyAsync(loop_anchor_pre_, coef_f_[(cs - 1) & 1], (size_t) R * kHcCoef * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream_));
+        const auto set_batch_loop = [&](int pass, bool lora_on) {
+            ops_->set_loop_state(pass, lora_on);
+            for (int i = 0; i < v.n; ++i) seg(i)->op_[(size_t) head_]->set_loop_state(pass, lora_on);
+        };
+        struct BatchLoopReset {
+            decltype(set_batch_loop)& fn;
+            ~BatchLoopReset() { fn(0, false); }
+        } batch_loop_reset{set_batch_loop};
+
+        for (int p = 0; p < n_passes; ++p) {
+            if (p >= 1) {
+                if (loop_prev_ && p == n_passes - 1)
+                    DS_CUDA(cudaMemcpyAsync(loop_prev_, x_, (size_t) R * kHcMult * n * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_));
+                const DsEntryWeights* ew = la.entry_for_pass(p);
+                if (!ew || !ds41_entry_apply(loop_anchor_, x_, ew->gs, ew->gm, ew->a, ew->b, ew->rank, ew->is_zero,
+                                             R, kHcMult, (int) n, x_, loop_entry_sc_, stream_))
+                    return fail("deepseek41: batch loop entry_apply failed");
+                DS_CUDA(cudaMemcpyAsync(coef_f_[(cs - 1) & 1], loop_anchor_pre_, (size_t) R * kHcCoef * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_));
+            }
+            set_batch_loop(p, (p >= 1) || la.control());
+            for (int il = cs; il < ce; ++il)
+                if (!run_batch_layer(il, il > cs)) return false;
+            hc_post(ffn_sum_, x2_, coef_f_[(ce - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        }
+        set_batch_loop(0, false);
+        if (loop_prev_ && n_passes >= 2 && la.cd_omega() != 0.0f) {
+            if (!ds41_loop_cd(x_, loop_prev_, la.cd_omega(), R, kHcMult, (int) n, x_, stream_))
+                return fail("deepseek41: batch loop_cd failed");
+        }
+        set_batch_loop(0, (n_passes > 1) || la.control());
+        for (int il = ce; il < il_hi; ++il)
+            if (!run_batch_layer(il, il > ce)) return false;
         return true;
     }
 
@@ -1889,7 +1951,8 @@ private:
         const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
         const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
-        for (int il = 0; il < g_.n_layers; ++il) {
+        const int prelude_end = m_.loop_active() ? m_.loop_adapter()->core_start() : g_.n_layers;
+        for (int il = 0; il < prelude_end; ++il) {
             const int card_run = m_.card_of(il);   // the card current runs this layer
             if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
                 if (tail_pending) {
@@ -1976,6 +2039,57 @@ private:
                            : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
                     return false;
             }
+        }
+        if (m_.loop_active()) {
+            const DsLoopAdapter& la = *m_.loop_adapter();
+            const int cs = la.core_start(), ce = la.core_end(), n_passes = la.passes();
+            if (tail_pending) {
+                if (!run_tail(cs - 1, pos, T)) return false;
+                tail_pending = false;
+            }
+            DS_CUDA(cudaMemcpyAsync(loop_anchor_, x_, (size_t) T * kHcMult * n * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_));
+            DS_CUDA(cudaMemcpyAsync(loop_anchor_pre_, coef_f_[(cs - 1) & 1], (size_t) T * kHcCoef * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_));
+            struct SoloLoopReset {
+                LayerOps* op;
+                ~SoloLoopReset() { op->set_loop_state(0, false); }
+            } solo_loop_reset{ops_};
+            const auto run_eager = [&](int il) -> bool {
+                if (!enqueue_head(il, pos, token, st, false, T)) return false;
+                if (fused_) {
+                    if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
+                               : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
+                        return false;
+                } else {
+                    if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
+                }
+                return enqueue_tail(il, pos, st, T);
+            };
+            for (int p = 0; p < n_passes; ++p) {
+                if (p >= 1) {
+                    if (loop_prev_ && p == n_passes - 1)
+                        DS_CUDA(cudaMemcpyAsync(loop_prev_, x_, (size_t) T * kHcMult * n * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, stream_));
+                    const DsEntryWeights* ew = la.entry_for_pass(p);
+                    if (!ew || !ds41_entry_apply(loop_anchor_, x_, ew->gs, ew->gm, ew->a, ew->b, ew->rank, ew->is_zero,
+                                                 T, kHcMult, (int) n, x_, loop_entry_sc_, stream_))
+                        return fail("deepseek41: decode loop entry_apply failed");
+                    DS_CUDA(cudaMemcpyAsync(coef_f_[(cs - 1) & 1], loop_anchor_pre_,
+                                            (size_t) T * kHcCoef * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                }
+                ops_->set_loop_state(p, (p >= 1) || la.control());
+                for (int il = cs; il < ce; ++il)
+                    if (!run_eager(il)) return false;
+            }
+            ops_->set_loop_state(0, false);
+            if (loop_prev_ && n_passes >= 2 && la.cd_omega() != 0.0f) {
+                if (!ds41_loop_cd(x_, loop_prev_, la.cd_omega(), T, kHcMult, (int) n, x_, stream_))
+                    return fail("deepseek41: decode loop_cd failed");
+            }
+            ops_->set_loop_state(0, (n_passes > 1) || la.control());
+            for (int il = ce; il < g_.n_layers; ++il)
+                if (!run_eager(il)) return false;
         }
         if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
         if (!want_out && !next && !logits_out) {
@@ -2255,7 +2369,8 @@ private:
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
-          *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
+          *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr,
+          *loop_anchor_ = nullptr, *loop_prev_ = nullptr, *loop_anchor_pre_ = nullptr, *loop_entry_sc_ = nullptr;
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     // per Engram layer: its dequantized rows (mapped host memory) as the host and the kernels see them, the projection's
     // q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer

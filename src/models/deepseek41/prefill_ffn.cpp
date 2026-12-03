@@ -14,11 +14,13 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -73,7 +75,7 @@ ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t*
 class Impl final : public PrefillFfn {
 public:
     Impl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), card_(card), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     ~Impl() override {
         core::OnDevice here(device_);
         stop_prefetch();
@@ -129,6 +131,10 @@ public:
         ok = ok && dev(gu_, R * 2 * ff * 4);
         ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
              dev(bnd_all_, bnd_cap * 4);
+        if (ok && m_.loop_active() && card_ == m_.head_card()) {
+            const int r = std::max(m_.loop_adapter()->lora_rank(), 1);
+            ok = dev(lora_sc_, (size_t) kSharedRows * (size_t) r * sizeof(float));
+        }
         ok = ok && pin(h_ids_, E * 4);
         for (int i = 0; i < 2; ++i) {
             ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
@@ -203,7 +209,8 @@ public:
             stop_prefetch();
             ahead_ = false;
             ahead_primed_ = true;
-            if (tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+            const bool allow_ahead = !(m_.loop_active() && card_ == m_.head_card());
+            if (allow_ahead && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
                 ahead_ = start_ahead();
                 if (ahead_) {
                     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
@@ -238,7 +245,8 @@ public:
         if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
             stop_prefetch();
             ahead_ = false;
-            if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+            const bool allow_ahead = !(m_.loop_active() && card_ == m_.head_card());
+            if (allow_ahead && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
         }
         ahead_primed_ = false;
         if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
@@ -418,20 +426,48 @@ public:
         }
         float* sg = gu_;
         float* su = gu_ + (size_t) kSharedRows * nf;
+        const DsLayerLoRA* ll = (loop_lora_ && m_.loop_adapter()) ? m_.loop_adapter()->lora_for(il) : nullptr;
         // the three dense products over sub-chunks of kSharedRows tokens
         for (int t0 = 0; t0 < T; t0 += kSharedRows) {
             const int nc = std::min(kSharedRows, T - t0);
+            const float* xt = x + (size_t) t0 * n;
+            float* ot = out + (size_t) t0 * n;
             const int32_t b[2] = {0, nc};
             put_words(b, sbnd_, 2, stream);
-            mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
+            mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
             dense(gt, nf, n, xq1_, nc, sg, stream);
-            if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
+            if (ll && ll->sh_w1.valid() &&
+                !ds41_lora_add(xt, n, sg, nf, ll->sh_w1.a, ll->sh_w1.b_eff, ll->sh_w1.in_dim, ll->sh_w1.out_dim,
+                               ll->sh_w1.rank, nc, lora_sc_, stream)) {
+                err = "deepseek41: prefill sh_w1 lora launch failed";
+                return false;
+            }
+            if (up->type != gt->type) mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
             dense(up, nf, n, xq1_, nc, su, stream);
-            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-            dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+            if (ll && ll->sh_w3.valid() &&
+                !ds41_lora_add(xt, n, su, nf, ll->sh_w3.a, ll->sh_w3.b_eff, ll->sh_w3.in_dim, ll->sh_w3.out_dim,
+                               ll->sh_w3.rank, nc, lora_sc_, stream)) {
+                err = "deepseek41: prefill sh_w3 lora launch failed";
+                return false;
+            }
+            if (ll && ll->sh_w2.valid()) {
+                kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], sg, 1, nf * nc, nf * nc, stream);
+                mmq::quantize(sg, nullptr, xq2_, dn->type, nf, nf, nc, stream);
+                dense(dn, n, nf, xq2_, nc, ot, stream);
+                if (!ds41_lora_add(sg, nf, ot, n, ll->sh_w2.a, ll->sh_w2.b_eff, ll->sh_w2.in_dim, ll->sh_w2.out_dim,
+                                   ll->sh_w2.rank, nc, lora_sc_, stream)) {
+                    err = "deepseek41: prefill sh_w2 lora launch failed";
+                    return false;
+                }
+            } else {
+                mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+                dense(dn, n, nf, xq2_, nc, ot, stream);
+            }
         }
         return true;
     }
+
+    void set_loop_lora(bool active) override { loop_lora_ = active; }
 
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override {
         core::OnDevice here(device_);
@@ -1127,8 +1163,11 @@ private:
     std::vector<std::vector<int>> pf_list_;
     std::vector<int64_t> pf_base_;             // [layer] the ring order's first piece of the layer
     int cap_;
+    const int card_;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
+    bool loop_lora_ = false;
+    float* lora_sc_ = nullptr;
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
