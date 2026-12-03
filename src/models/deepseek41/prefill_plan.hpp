@@ -51,6 +51,7 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    uint64_t loop_extra_fixed_bytes = 0;   // sub-chunked entry_apply scratch when --loop-adapter is active
     uint64_t loop_extra_token_bytes = 0;   // anchor + LoopCD prev + anchor pre_lag scratch when --loop-adapter is active
 };
 
@@ -73,7 +74,8 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * kStageExperts + R * 4) + d.attn_fixed_bytes;
+    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * kStageExperts + R * 4) + d.attn_fixed_bytes +
+           d.loop_extra_fixed_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }

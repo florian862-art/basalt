@@ -136,8 +136,9 @@ public:
             if (ok && m_.loop_active() && c == m_.head_card()) {
                 const DsLoopAdapter& la = *m_.loop_adapter();
                 const size_t entry_f = 3 * 4 * n + 4 + 4 * (size_t) std::max(la.entry_rank(), 1);
+                const size_t entry_sub = std::min<size_t>(C, 1024);
                 ok = buf(cd.loop_anchor, C * 4 * n) && buf(cd.loop_anchor_pre, C * kHcCoef) &&
-                     buf(cd.loop_entry_sc, C * entry_f);
+                     buf(cd.loop_entry_sc, entry_sub * entry_f);
                 if (ok && la.passes() >= 2 && la.cd_omega() != 0.0f) ok = buf(cd.loop_prev, C * 4 * n);
             }
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
@@ -756,10 +757,15 @@ private:
                                                 (size_t) Tf * 4 * n * sizeof(float), cudaMemcpyDeviceToDevice, st));
                     }
                     const DsEntryWeights* ew = la.entry_for_pass(p);
-                    if (!ew || !ds41_entry_apply(cd.loop_anchor, cd.x + (size_t) r1 * 4 * n, ew->gs, ew->gm, ew->a, ew->b,
-                                                 ew->rank, ew->is_zero, Tf, 4, (int) n, cd.x + (size_t) r1 * 4 * n,
-                                                 cd.loop_entry_sc, st))
-                        return fail("deepseek41: prefill loop entry_apply failed");
+                    if (!ew) return fail("deepseek41: prefill loop entry missing");
+                    for (int t0 = 0; t0 < Tf; t0 += 1024) {
+                        const int nt = std::min(1024, Tf - t0);
+                        const size_t off_f = (size_t) t0 * 4 * n;
+                        if (!ds41_entry_apply(cd.loop_anchor + off_f, cd.x + (size_t) (r1 + t0) * 4 * n, ew->gs, ew->gm,
+                                              ew->a, ew->b, ew->rank, ew->is_zero, nt, 4, (int) n,
+                                              cd.x + (size_t) (r1 + t0) * 4 * n, cd.loop_entry_sc, st))
+                            return fail("deepseek41: prefill loop entry_apply failed");
+                    }
                     float* anchor_dst = cd.coef_f[(cs - 1) & 1];
                     DS_CUDA(cudaMemcpyAsync(anchor_dst + (size_t) r1 * kHcCoef, cd.loop_anchor_pre,
                                             (size_t) Tf * kHcCoef * sizeof(float), cudaMemcpyDeviceToDevice, st));
