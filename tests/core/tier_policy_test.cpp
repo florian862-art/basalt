@@ -611,6 +611,25 @@ int main() {
         CHECK(hs.main == 0 && hs.ram == 384 && hs.file == 0);
     }
 
+    // reclaim_keep_free: homed tiers keep reserve + floor; copies-only tiers keep at least kCopiesReclaimHeadroom
+    // (capped by reserve/modules) even when vram-reserve-mib is 0, without stacking reserve on top of a non-zero floor
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        const uint64_t res = 512 * MiB, mod = 896 * MiB;
+        // homed tiers keep reserve + floor
+        CHECK(reclaim_keep_free(true, res, mod, 0) == res);
+        CHECK(reclaim_keep_free(true, res, mod, 256 * MiB) == res + 256 * MiB);
+        // copies-only at --vram-reserve-mib 0 keeps kCopiesReclaimHeadroom (256 MiB) for graph capture
+        CHECK(reclaim_keep_free(false, res, mod, 0) == kCopiesReclaimHeadroom);
+        // copies-only at default --vram-reserve-mib 256 keeps 256 MiB (no double-count cliff)
+        CHECK(reclaim_keep_free(false, res, mod, 256 * MiB) == 256 * MiB);
+        // copies-only with larger explicit reserve honours the user's floor
+        CHECK(reclaim_keep_free(false, res, mod, 512 * MiB) == 512 * MiB);
+        // copies-only never exceeds the tier's own reserve/modules budget when floor is 0
+        CHECK(reclaim_keep_free(false, 128 * MiB, 0, 0) == 128 * MiB);
+        CHECK(reclaim_keep_free(false, 512 * MiB, 64 * MiB, 0) == 64 * MiB);
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

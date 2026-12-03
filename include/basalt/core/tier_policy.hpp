@@ -316,6 +316,20 @@ inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, ui
 /// anything goes). The plan caps its slots at the count, so fewer than it means the card could not hold it.
 inline bool holds_exact(int64_t asked, int64_t base, int64_t ext) { return asked <= 0 || base + ext >= asked; }
 
+/// Minimum free VRAM headroom (bytes) a copies-only tier preserves when reclaiming lent slots so first-decode
+/// CUDA graph capture and driver allocations have headroom even at `--vram-reserve-mib 0`.
+constexpr uint64_t kCopiesReclaimHeadroom = 256ull << 20;
+
+/// Free VRAM headroom (bytes) kept when reclaiming lent slots:
+/// - homed tiers keep `reserve + floor` so prompts fit beside permanent homes;
+/// - copies-only tiers keep `max(floor, min(cap, kCopiesReclaimHeadroom))` where `cap` bounds the headroom
+///   to the tier's module/reserve budget without stacking both on top of `floor`.
+inline uint64_t reclaim_keep_free(bool has_main_homes, uint64_t reserve, uint64_t modules, uint64_t floor) {
+    if (has_main_homes) return reserve + floor;
+    const uint64_t cap = modules > 0 ? std::min(reserve, modules) : reserve;
+    return std::max(floor, std::min(cap, kCopiesReclaimHeadroom));
+}
+
 /// Slots per layer a lent arena opens again with: all `lent` when they fit above the reserve, else what fits above the
 /// tier's own room and the reserve.
 inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t lent) {
