@@ -47,17 +47,19 @@ Basis: `jesdga95/basalt` `main @ 8d8bb789` (enthält bereits gemergte **#1190** 
 | 5 | **[#1227](https://github.com/jesdga95/basalt/pull/1227)** | `fix/qwen4exp-fp4-fused-chunk-wddm` | Fix `#1155`: `fp4_fused`-Scratch (`−410 MiB`), `chunk_plan`-Tail-Bug, WDDM Cross-Stream-Flushes |
 | 6 | **[#1239](https://github.com/jesdga95/basalt/pull/1239)** | `pr/q5k-d-fmts` | `Q5_K` (`X(13)`) in `D_FMTS` + komplette Hy4-flash Hybrid-Pack-Doku (`25L Q5_K/16L Q4_K-Q5_K`, `25L Q4_K/16L Q3_K`) |
 | 7 | **[#1241](https://github.com/jesdga95/basalt/pull/1241)** | `pr/ernie55-long-ctx-decode` | ERNIE-5.5 Long-Context Decode: TC-Indexer (`17–31×`), Multi-Block Radix Top-K (`18–37×`), TC Split-KV HCA (`1,9–3,4×`), `128 MiB` Lend-Segment (`+17–20 %` 1-GPU 128K, `+50–85 %` im Split @ 150K) |
-| 8 | *Follow-up nach `#1140`* | `pr/core-reclaim-elastic-kv` | Rein `core/`: `reclaim_keep_free()` ohne Doppelzählung bei copies-only Tiers (`~1,25 GiB` VRAM zurück @ 137K–172K ERNIE) |
-| 9 | *ersetzt durch `#955`* | Cherry-Pick `3ddd68ec` | Bit-exakte AVX2 Multi-Token `Q4_K`/`Q5_K`/`Q6_K` CPU-Kernel *(beim Post-Qwen4-Rebase droppen — Community-PR `#955` ist seit 04.12. in Upstream `main`)* |
+| 8 | **[#1332](https://github.com/jesdga95/basalt/pull/1332)** | `fix/serve-slot0-zombie-checkpoints` | Slot-0-Solo-Checkpoints beim Parken/Trimmen sauber migrieren & leeren (`merge_prefix_checkpoints`) + `kv_valid_`-Guard in `deepseek41::Session::running_restored()` |
+| 9 | **[#1333](https://github.com/jesdga95/basalt/pull/1333)** | `fix/qwen4exp-grouped-kv-prompt-split` | 2D-strided `StagedCopy::copy_2d()` + Pitch-Propagation für Elastic Grouped KV (`QsaKvGroup`, `page_mul > 1`) im `qwen4exp` Prompt-Split (26/26 2-GPU-Tests PASS) |
+| 10 | *Follow-up nach `#1140`* | `pr/core-reclaim-elastic-kv` | Rein `core/`: `reclaim_keep_free()` ohne Doppelzählung bei copies-only Tiers (`~1,25 GiB` VRAM zurück @ 137K–172K ERNIE) |
+| 11 | *ersetzt durch `#955`* | Cherry-Pick `3ddd68ec` | Bit-exakte AVX2 Multi-Token `Q4_K`/`Q5_K`/`Q6_K` CPU-Kernel *(beim Post-Qwen4-Rebase droppen — Community-PR `#955` ist seit 04.12. in Upstream `main`)* |
 
 ### 4 geprüfte Community-PRs (neu seit `v2`)
 
 | # | Upstream-PR | Inhalt & Nutzen |
 |---:|---|---|
-| 10 | **[#1218](https://github.com/jesdga95/basalt/pull/1218)** | `ExpertPool` Core-Mask-Pinning (hält Host-P-Core `CPU 0` frei) + Opt-in `--pool-affinity e-cores` |
-| 11 | **[#970](https://github.com/jesdga95/basalt/pull/970)** | CUDA Router Prompt-Token Register-Caching (`xreg`-Pfad, bit-exakt, `ds41_router_parity` OK) |
-| 12 | **[#1116](https://github.com/jesdga95/basalt/pull/1116)** | Vision AVX2 GEMM ohne Register-Spills + Cache-Blocking (`vision_gemm_cpu_test` PASS) |
-| 13 | **[#1238](https://github.com/jesdga95/basalt/pull/1238)** | Pinned-RAM-Budget ohne CMA-Fehlzählung + Schutz vor Huge-Page-Compaction-Stalls |
+| 12 | **[#1218](https://github.com/jesdga95/basalt/pull/1218)** | `ExpertPool` Core-Mask-Pinning (hält Host-P-Core `CPU 0` frei) + Opt-in `--pool-affinity e-cores` |
+| 13 | **[#970](https://github.com/jesdga95/basalt/pull/970)** | CUDA Router Prompt-Token Register-Caching (`xreg`-Pfad, bit-exakt, `ds41_router_parity` OK) |
+| 14 | **[#1116](https://github.com/jesdga95/basalt/pull/1116)** | Vision AVX2 GEMM ohne Register-Spills + Cache-Blocking (`vision_gemm_cpu_test` PASS) |
+| 15 | **[#1238](https://github.com/jesdga95/basalt/pull/1238)** | Pinned-RAM-Budget ohne CMA-Fehlzählung + Schutz vor Huge-Page-Compaction-Stalls |
 
 ---
 
@@ -84,4 +86,5 @@ Saubere Idle-CPU-ABBA-Messungen auf dem Core Ultra 7 270K Plus (`8P+16E`) zeigen
 ### 3. Weiterführende Dateien
 - **[`PERFORMANCE.md`](PERFORMANCE.md):** Komplette Performance-Referenzkarte, Arrow-Lake-ABBA-Studien (`#1218` & `#1236`), Long-Context- und Hybrid-Pack-Messwerte.
 - **[`MODELS-AND-EVALS.md`](MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen und Quant-Vergleiche.
+- **[`LOOP-HALLUCINATION-ANALYSIS.md`](LOOP-HALLUCINATION-ANALYSIS.md):** Vollständige Postmortem- & Bisektions-Analyse zu Looped-DeepSeek-Halluzinationen und Draft-Acceptance-Einbrüchen (inkl. PR #1332/#1333, Stufen 0–4, Tail-Masse-Beweis und Diagnose-Playbook).
 - **[`regression-suite/README.md`](regression-suite/README.md):** Automatisierte 5-stufige Regressions- & Benchmark-Suite gegen feste Hardware-Baselines.
