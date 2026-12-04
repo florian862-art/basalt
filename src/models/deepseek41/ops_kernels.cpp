@@ -745,12 +745,16 @@ public:
         // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
         r.copies = m_.context_bytes(card_) + kModuleRoom;
         // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
-        // caches are small) the largest chunk the context allows
-        const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                              prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
+        // caches are small) the largest chunk the context allows (capped by --homes-max-chunk when set). kVisionRoom is
+        // reserved only when vision is actually enabled for this server.
+        const int h_max = m_.homes_max_chunk() > 0 ? std::clamp(m_.homes_max_chunk(), prefillp::kMinChunk, prefillp::kMaxChunk)
+                                                   : prefillp::kMaxChunk;
+        const int h_home = std::min(prefillp::kHomeChunk, h_max);
+        const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, h_home),
+                                              prefillp::workspace_bytes(d, (int) std::min<int64_t>(h_max, ctx_)));
         r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + kModuleRoom +
-                  (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
-        r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
+                  (card_ == 0 && m_.vision_enabled() && m_.pack().vision.bytes ? kVisionRoom : 0);
+        r.beside_homes = prefillp::workspace_bytes(d, std::min(prefillp::kShortChunk, h_max)) + prefillp::kShortMargin;
         r.modules = kModuleRoom;
         // the tier is opened once, in the start's plan, which reads its experts in the start's pass
         core::LoadPlan* reads = m_.planning();

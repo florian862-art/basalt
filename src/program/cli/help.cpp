@@ -168,6 +168,7 @@ void usage() {
                  "  --loop-cd-min-omega F    LoopCD omega floor after decay-end (default 0.0)\n"
                  "  --loop-cd-answer-omega F LoopCD omega override once </think> is generated (unset: follow schedule)\n"
                  "  --loop-lora-scale F      multiplier applied to the loop adapter's LoRA scale (default 1.0)\n"
+                 "  --homes-max-chunk N      cap the prompt chunk reserved beside VRAM expert homes (default 0: model default; e.g. 2048 or 4096 frees VRAM for more homes)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\n"
                  "                       equal chunks of at most 16384 tokens (32768 for packs whose expert blobs\n"
                  "                       exceed 1.5 MiB, such as NVFP4), within\n"

@@ -924,7 +924,10 @@ public:
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_alone_rows() const override {
+        return m_.homes_max_chunk() > 0 ? std::min(prefillp::kHomeChunk, std::max(prefillp::kMinChunk, m_.homes_max_chunk()))
+                                        : prefillp::kHomeChunk;
+    }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this

@@ -160,6 +160,10 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// True when --vision was enabled for this load (controls whether kVisionRoom is reserved beside VRAM homes).
+    bool vision_enabled() const { return tiers_.vision; }
+    /// Optional --homes-max-chunk cap (0 = default kHomeChunk/kMaxChunk).
+    int homes_max_chunk() const { return tiers_.homes_max_chunk; }
     /// Opt-in recurrent-depth loop adapter (null when --loop-adapter was not given).
     const DsLoopAdapter* loop_adapter() const { return loop_adapter_.get(); }
     /// True when the loop adapter is loaded and active (run_passes >= 2 or control).
