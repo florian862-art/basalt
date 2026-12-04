@@ -184,6 +184,7 @@ void LoadPlan::add(LoadItem it) {
 void LoadPlan::after_reads(std::function<bool(std::string&)> step) { steps_.push_back(std::move(step)); }
 
 void LoadPlan::append(const LoadPlan& other) {
+    planned_ram_bytes_ += other.planned_ram_bytes_;
     steps_.insert(steps_.end(), other.steps_.begin(), other.steps_.end());
     for (LoadItem it : other.items_) {
         if (it.from == nullptr) {
@@ -195,6 +196,7 @@ void LoadPlan::append(const LoadPlan& other) {
 }
 
 void LoadPlan::append_reusing(const LoadPlan& other) {
+    planned_ram_bytes_ += other.planned_ram_bytes_;
     // this plan's device reads by file and range: "path" or "fd:<n>", offset, bytes, conversion
     const auto key = [](const File& f, const LoadItem& it) {
         return (f.fd >= 0 ? "fd:" + std::to_string(f.fd) : f.path) + "@" + std::to_string(it.off) + "+" + std::to_string(it.bytes) +

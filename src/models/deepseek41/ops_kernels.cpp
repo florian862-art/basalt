@@ -33,7 +33,7 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
+constexpr uint64_t kModuleRoom = 4ull << 27;    // 512 MiB for kernel modules still to load when the tier opens (down from 896 MiB)
 constexpr uint64_t kVisionRoom = 3ull << 29;    // what the homes leave beside them when the pack carries a projector, whether or not vision is on: it sets the homes-or-copies plan, so the plan is the same in both; the encoder borrows the copies per picture and holds no memory of its own at rest
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
 struct ExpertPlan {
@@ -738,7 +738,7 @@ public:
             return false;
         }
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
-        const prefillp::Dims d = m_.prompt_dims();
+        const prefillp::Dims d = m_.prompt_dims(card_);
         core::ExpertTier::Reserve r;
         // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
         // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a

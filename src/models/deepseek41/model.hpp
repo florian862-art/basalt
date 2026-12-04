@@ -137,8 +137,8 @@ public:
     /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger
     /// expert slots (context_policy.hpp's choose_drafter_card); 0 without a split.
     int drafter_card() const { return cut_ > 0 ? drafter_card_ : 0; }
-    /// The sizes the prompt path's workspaces depend on.
-    prefillp::Dims prompt_dims() const;
+    /// The sizes the prompt path's workspaces depend on (`card` >= 0 omits head-card-only loop scratch on non-head cards).
+    prefillp::Dims prompt_dims(int card = -1) const;
     /// Device bytes of the compressed caches of a full context.
     uint64_t context_bytes() const;
     /// Device bytes of card `card`'s compressed caches of a full context (its kv-source layers only).

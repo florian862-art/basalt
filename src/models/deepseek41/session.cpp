@@ -443,7 +443,7 @@ public:
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) lend_tiers();
+                if (plan_tokens >= kLendTierTokens) lend_tiers(plan_tokens, /*tight_margin=*/false);
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
@@ -455,9 +455,14 @@ public:
                         return {};
                     }
                     err.clear();
+                    const bool tight = plan_tokens <= prefillp::kShortPrompt;
                     short_prompt_ = false;
-                    lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_failed(err);
+                    lend_tiers(plan_tokens, tight);
+                    if (!make_prefill_fit(plan_tokens, err, tight)) {
+                        err.clear();
+                        lend_all_tiers();
+                        if (!make_prefill_fit(plan_tokens, err, tight)) return prompt_failed(err);
+                    }
                 }
                 prefill_->progress = r.progress;
                 prefill_->live = r.live;
@@ -846,9 +851,14 @@ public:
         if (!ensure_positions(pos + n_rows, err)) return prompt_failed(err);
         if (!prefill_ && !make_prefill_fit(n_rows, err)) {
             err.clear();
+            const bool tight = n_rows <= prefillp::kShortPrompt;
             short_prompt_ = false;
-            lend_tiers();
-            if (!make_prefill_fit(n_rows, err)) return prompt_failed(err);
+            lend_tiers(n_rows, tight);
+            if (!make_prefill_fit(n_rows, err, tight)) {
+                err.clear();
+                lend_all_tiers();
+                if (!make_prefill_fit(n_rows, err, tight)) return prompt_failed(err);
+            }
         }
         tap_features();
         if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
@@ -1080,47 +1090,58 @@ private:
     // which it gives back before the next prompt allocates them again.
     // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
     // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-    bool make_prefill_fit(int tokens, std::string& err) {
-        const prefillp::Dims d = m_.prompt_dims();
-        // what every card holds is what the chunk gets: a split sizes to the tighter card
-        uint64_t free_b = ~0ull, total_b = 0;
-        std::string why;
+    bool make_prefill_fit(int tokens, std::string& err, bool tight_margin = false) {
+        std::array<prefillp::Dims, 2> dc{};
+        std::array<uint64_t, 2> free_c{}, margin_c{};
+        uint64_t total_b = 0;
+        std::string why, te;
+        const bool beside = short_prompt_;
+        const uint64_t base_margin = (beside || tight_margin) ? prefillp::kShortMargin : prefillp::kMargin;
         for (int c = 0; c < nc_; ++c) {
-            uint64_t f = 0;
-            if (!core::device_memory(m_.card_device(c), f, total_b, why)) {
+            dc[(size_t) c] = m_.prompt_dims(c);
+            if (!core::device_memory(m_.card_device(c), free_c[(size_t) c], total_b, why)) {
                 err = "deepseek41: cannot read the free device memory: " + why;
                 return false;
             }
-            free_b = std::min(free_b, f);
+            const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te);
+            const uint64_t floor_c = tier ? tier->free_floor() : 0;
+            margin_c[(size_t) c] = std::max(base_margin, floor_c);
         }
-        // the reserve stays free through the read: the chunk halves to fit above it
-        std::string te;
-        uint64_t floor_b = 0;
-        for (int c = 0; c < nc_; ++c)
-            if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
-        const bool beside = short_prompt_;
-        const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
         // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
         // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
         // reads it without lending the VRAM expert tier
+        auto plan_all = [&](int pt, std::string& perr) -> int {
+            int cap_min = prefillp::kMaxChunk;
+            for (int c = 0; c < nc_; ++c) {
+                prefillp::Fit f = prefillp::plan_chunk(dc[(size_t) c], free_c[(size_t) c], margin_c[(size_t) c], pt);
+                if (!f.chunk) {
+                    perr = f.error;
+                    return 0;
+                }
+                cap_min = std::min(cap_min, f.chunk);
+            }
+            return cap_min;
+        };
         int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-        prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
-        if (beside && !fit.chunk && tokens < plan_t) {
+        std::string plan_err;
+        int fit_chunk = plan_all(plan_t, plan_err);
+        if (beside && !fit_chunk && tokens < plan_t) {
             plan_t = tokens;
-            fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+            fit_chunk = plan_all(plan_t, plan_err);
         }
-        if (!fit.chunk) {
-            err = "deepseek41: " + fit.error;
+        if (!fit_chunk) {
+            err = "deepseek41: " + plan_err;
             return false;
         }
-        for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        for (int cap = fit_chunk; cap >= prefillp::kMinChunk; cap /= 2) {
             std::string e;
             LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
             void* sts[2] = {stream_on(0), stream_on(head_)};
             prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-            const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
             bool fits = prefill_ != nullptr;
             for (int c = 0; fits && c < nc_; ++c) {
+                const uint64_t after = prefillp::chunk_bytes(dc[(size_t) c], cap, plan_t) -
+                                       prefillp::workspace_bytes(dc[(size_t) c], cap) + margin_c[(size_t) c];
                 uint64_t f = 0;
                 std::string w;
                 fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
@@ -1137,11 +1158,41 @@ private:
     }
 
     // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
-    void lend_tiers() {
+    void lend_all_tiers() {
         std::string te;
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) t->lend_all();
+        }
+    }
+    // With a segmented arena (partial_lend), borrow only the segments this prompt chunk needs so the hottest cached
+    // experts remain resident in VRAM across follow-up turns; fall back to lend_all() when partial lend cannot cover it.
+    void lend_tiers(int tokens, bool tight_margin = false) {
+        std::string te;
+        const int cap_hi = tight_margin ? prefillp::kShortChunk : prefillp::kMaxChunk;
+        constexpr uint64_t kAllocSlack = 64ull << 20;   // per-buffer CUDA allocation alignment headroom
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* t = op_[(size_t) c]->expert_tier(te);
+            if (!t) continue;
+            if (!t->partial_lend()) {
+                t->lend_all();
+                continue;
+            }
+            const prefillp::Dims dc = m_.prompt_dims(c);
+            const uint64_t floor_c = t->free_floor();
+            const uint64_t margin_c = std::max(tight_margin ? prefillp::kShortMargin : prefillp::kMargin, floor_c);
+            const uint64_t above_floor = margin_c > floor_c ? margin_c - floor_c : 0;
+            bool lent = false;
+            for (int want = cap_hi; want >= prefillp::kMinChunk; want /= 2) {
+                if (want / 2 >= tokens && want / 2 >= prefillp::kMinChunk) continue;
+                const uint64_t need = prefillp::chunk_bytes(dc, want, tokens) + above_floor + kAllocSlack;
+                if (t->lend(need)) {
+                    lent = true;
+                    break;
+                }
+            }
+            if (!lent) t->lend_all();
         }
     }
     bool ensure_positions(int64_t positions, std::string& err) {

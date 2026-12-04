@@ -124,6 +124,10 @@ struct ExpertTierSpec {
     /// Host bytes the model will claim in RAM after tier sizing (such as a `--ple-io ram` n-gram table locked/touched
     /// in attach) that `host_available_memory` still counts as available; subtracted when sizing the RAM expert tier.
     uint64_t host_cache_keep = 0;
+    /// Total expert bytes across all MoE layers when `--gpu-mode split` splits the layers across multiple tiers (0:
+    /// single-card tier). Caps the first split tier's RAM room to its byte share of the whole model so card 0 and card 1
+    /// share the available RAM symmetrically instead of oversubscribing before LoadPlan faults and pins pages.
+    uint64_t split_total_expert_bytes = 0;
     int ring_pieces = 0;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk

@@ -88,6 +88,10 @@ public:
     void to_host(const void* dev_base, uint64_t bytes, uint8_t* host);
     /// Runs `step` once every file read of the plan has landed, before its copies from memory; a false fails the run.
     void after_reads(std::function<bool(std::string&)> step);
+    /// Tracks host RAM (plus driver pin-tracking) that an earlier tier reserved in this plan via demand-paged memory
+    /// before the loader faults and pins it, so a second split tier subtracts it from host_available_memory().
+    void reserve_ram(uint64_t bytes) { planned_ram_bytes_ += bytes; }
+    uint64_t planned_ram_bytes() const { return planned_ram_bytes_; }
     const std::vector<File>& files() const { return files_; }
     const std::vector<LoadItem>& items() const { return items_; }
     const std::vector<std::function<bool(std::string&)>>& steps() const { return steps_; }
@@ -103,6 +107,7 @@ private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
     std::vector<std::function<bool(std::string&)>> steps_;
+    uint64_t planned_ram_bytes_ = 0;
 };
 
 class Loader {

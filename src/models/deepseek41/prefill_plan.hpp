@@ -66,7 +66,7 @@ inline uint64_t per_token_bytes(const Dims& d) {
 
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk) {
-    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
+    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kMinChunk * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 

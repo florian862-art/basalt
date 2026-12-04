@@ -260,7 +260,11 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (cards() > 1) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
+        uint64_t total_exp = 0;
+        for (const ExpertLayer& e : pack_.experts) total_exp += (uint64_t) g.n_expert * e.blob_bytes;
+        s.split_total_expert_bytes = total_exp;
     }
+    s.lend_segment = 128ull << 20;   // 128 MiB VMM segments so short/medium prompts keep the hottest copies in VRAM
     if (loop_active() && card == head_card() && loop_adapter_->passes() >= 2) {
         const int cs = loop_adapter_->core_start(), ce = loop_adapter_->core_end();
         const float w_core = (float) loop_adapter_->passes();
@@ -301,7 +305,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
 
 bool DsModel::loop_active() const { return loop_adapter_ && loop_adapter_->active(); }
 
-prefillp::Dims DsModel::prompt_dims() const {
+prefillp::Dims DsModel::prompt_dims(int card) const {
     const Geometry& g = pack_.geo;
     prefillp::Dims d;
     d.n_embd = g.n_embd;
@@ -315,7 +319,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
-    if (loop_active()) {
+    if (loop_active() && (card < 0 || card == head_card())) {
         const uint64_t n = (uint64_t) g.n_embd;
         const bool need_prev = loop_adapter_->cd_active();
         // anchor [4, n], optional LoopCD prev [4, n], anchor pre_lag [hc_coef]; entry_apply runs in 1024-token sub-chunks
@@ -745,7 +749,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
         const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+                              prefillp::chunk_bytes(prompt_dims(c), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     if (r.ok()) r = sessions.front()->prepare();
