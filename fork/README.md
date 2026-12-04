@@ -53,15 +53,17 @@ Basis: `jesdga95/basalt` `main @ 8d8bb789` (enthält bereits gemergte **#1190** 
 | 11 | *ersetzt durch `#955`* | Cherry-Pick `3ddd68ec` | Bit-exakte AVX2 Multi-Token `Q4_K`/`Q5_K`/`Q6_K` CPU-Kernel *(beim Post-Qwen4-Rebase droppen — Community-PR `#955` ist seit 04.12. in Upstream `main`)* |
 | 12 | *Feature-Branch (PR optional)* | `feat/basalt-all-in-one` / `feat/loop-adapters` | DeepSeek-V4.1 DSpark **lossless `drawn_drafts`** (Leviathan/Chen Rejection Sampling): CUDA-Graph-fähiger 2-Stage-Split-Sampler (`dspark_sample_row`, `+0,19 ms/Block`), Solo + Multi-Slot-Batch & 2-GPU-Split, `top_k <= 64` Narrow-Path-Guard, `ds41_dspark_parity` PASS (`16k`-Draw verlustfrei, `5/5` @ `V=129280`); `+6–14 pp` Draft-Akzeptanz / `+3–9,4 %` `tok/s` bei `T >= 0.7` *(aktiv bei unseeded Requests mit `top-k <= 64`)* |
 | 13 | *Feature-Branch (PR optional)* | `feat/basalt-all-in-one` / `feat/loop-adapters` | DeepSeek-V4.1 **Split-Mode `PeerShare` + Windowed Short-Prompt**: temporäres Idle-Card-Borrowing im `--gpu-mode split`-Prefill (0 MiB Decode-VRAM-Overhead, fused `act_quant`, CPU-Skip ab `T >= 512`, `+12–18 %` Prefill auf Stock & Looped) + 8er-Decode-Fenster für kurze Prompts/Tails `< 48` Tokens ohne VRAM-Tier-Lend (`lends=0`) |
+| 14 | *Feature-Branch (PR optional)* | `feat/basalt-all-in-one` / `feat/loop-adapters` | DeepSeek-V4.1 **Prefill-Workspace-Aliasing (`19*n → 11*n`)**: strikt disjunkte Single-Stream-Scratch-Buffer (`kv_dev`/`x2`/`attn`/`moe`, `cur`/`sh`, `normed`/`sum`) sparen **`−1,25 GiB/GPU` bei `8192`-Token-Chunks**; stellt volle `8K`-Chunks + bidirektionales `PeerShare` auf 16-GB-Karten auch neben `--draft-experts 64` wieder her (`+22,1 %` @ 99K Looped-Prefill: `2.215,7 → 2.704,8 tok/s`, `3.455 tok/s` Peak, `64/64` exakt bei gleicher Chunk-Größe) |
+| 15 | *Feature-Branch (PR optional)* | `feat/basalt-all-in-one` / `feat/loop-adapters` | Opt-in **`--split-peer-fetch N`** (`core/` + `deepseek41`, Default **`0` = aus**, `1..8`): nicht-verdrängende Scratch-Slots auf der Idle-Partner-GPU im `--gpu-mode split`-Solo-Decode, um den zweiten PCIe-Link für Experten-Misses mitzunutzen (auto-deaktiviert in der 2-Stage-Split-Pipeline; Aktivierungsleitfaden siehe unten) |
 
 ### 4 geprüfte Community-PRs (neu seit `v2`)
 
 | # | Upstream-PR | Inhalt & Nutzen |
 |---:|---|---|
-| 14 | **[#1218](https://github.com/jesdga95/basalt/pull/1218)** | `ExpertPool` Core-Mask-Pinning (hält Host-P-Core `CPU 0` frei) + Opt-in `--pool-affinity e-cores` |
-| 15 | **[#970](https://github.com/jesdga95/basalt/pull/970)** | CUDA Router Prompt-Token Register-Caching (`xreg`-Pfad, bit-exakt, `ds41_router_parity` OK) |
-| 16 | **[#1116](https://github.com/jesdga95/basalt/pull/1116)** | Vision AVX2 GEMM ohne Register-Spills + Cache-Blocking (`vision_gemm_cpu_test` PASS) |
-| 17 | **[#1238](https://github.com/jesdga95/basalt/pull/1238)** | Pinned-RAM-Budget ohne CMA-Fehlzählung + Schutz vor Huge-Page-Compaction-Stalls |
+| 16 | **[#1218](https://github.com/jesdga95/basalt/pull/1218)** | `ExpertPool` Core-Mask-Pinning (hält Host-P-Core `CPU 0` frei) + Opt-in `--pool-affinity e-cores` |
+| 17 | **[#970](https://github.com/jesdga95/basalt/pull/970)** | CUDA Router Prompt-Token Register-Caching (`xreg`-Pfad, bit-exakt, `ds41_router_parity` OK) |
+| 18 | **[#1116](https://github.com/jesdga95/basalt/pull/1116)** | Vision AVX2 GEMM ohne Register-Spills + Cache-Blocking (`vision_gemm_cpu_test` PASS) |
+| 19 | **[#1238](https://github.com/jesdga95/basalt/pull/1238)** | Pinned-RAM-Budget ohne CMA-Fehlzählung + Schutz vor Huge-Page-Compaction-Stalls |
 
 ---
 
@@ -85,7 +87,31 @@ Saubere Idle-CPU-ABBA-Messungen auf dem Core Ultra 7 270K Plus (`8P+16E`) zeigen
 }
 ```
 
-### 3. Weiterführende Dateien
+### 3. Opt-in `--split-peer-fetch N` (Split-Mode Decode Peer-Fetch, Default `0` = aus)
+Im `--gpu-mode split` rechnet im Solo-Decode immer nur eine der beiden GPUs gleichzeitig, während die andere Karte und ihr PCIe-Link brachliegen. Mit `--split-peer-fetch N` (`N = 1..8`) öffnet jede Split-Karte `N` nicht-verdrängende Scratch-Slots auf der Partner-GPU: Die heißesten Misses landen weiterhin mit 1 Kopie direkt im Haupt-VRAM, während überschüssige Misses über den zweiten PCIe-Link auf der Partner-GPU berechnet werden (ohne doppelte Hintergrund-Kopien). Während einer 2-Stage-Split-Pipeline (Multi-Slot) deaktiviert sich der Helper automatisch.
+
+- **Standardwert:** `0` (**aus** — `0 MiB` VRAM-Reserve, `0` Overhead, unverändertes Verhalten ohne Flag).
+- **Aktivierung per CLI:**
+  ```bash
+  basalt --model ... --gpu 1,0 --gpu-mode split --split-peer-fetch 2
+  ```
+- **Aktivierung in `basalt_config.json`** *(direkt im jeweiligen DeepSeek-Modelleintrag, nicht im globalen `"engine"`-Block)*:
+  ```json
+  {
+    "model": "/models/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
+    "split-peer-fetch": 2
+  }
+  ```
+- **Wann einschalten (`2` als Startwert, ggf. `4` bei sehr schmalem Link):**
+  - **Multi-Channel-Server-/Workstation-RAM (4-, 8- oder 12-Kanal, z. B. AMD EPYC / Threadripper / Intel Xeon):** Host-RAM-Bandbreite (`>= 150–400 GB/s`) ist im Solo-Decode nicht durch CPU-Worker + 1 GPU ausgelastet — der zweite PCIe-Link holt echte Zusatzbandbreite.
+  - **Schmale PCIe-Links (PCIe 3.0 x8/x16, PCIe 4.0 x4/x8, Riser/OcuLink):** Ein einzelner GPU-Link (~8–16 GB/s) bremst Experten-Misses stark aus; ein zweiter paralleler Link entlastet den Bus direkt.
+  - **Wenig CPU-Worker (`--pool-workers` klein / schwache Host-CPU):** Wenn der PCIe-Bus den Hauptteil der Misses trägt und noch freie RAM-Bandbreite übrig ist.
+  - *Slot-Wahl:* `--split-peer-fetch 2` reserviert nur ~30–40 MiB/GPU (praktisch kein Verlust an permanenten VRAM-Experten-Slots); `4` nur bei starkem PCIe-Engpass und genügend freiem VRAM.
+- **Wann NICHT einschalten (`0` = Default belassen):**
+  - **Dual-Channel-Desktop-DDR5 + PCIe 5.0 x8/x16** (z. B. Intel Arrow Lake / AMD AM5 + 2× RTX 5070 Ti): 15 CPU-Worker (~70–80 GB/s) + 1× PCIe 5.0 x8 (~30 GB/s) sättigen Dual-Channel-DDR5 im Solo-Decode bereits vollständig — in unseren A/B-Messungen konvergierte `bus_share_` auf exakt dieselben `40 %` (`0 %` Netto-Gewinn auf Stock & Looped).
+  - **Extrem knapper VRAM** (jeder einzelne permanente Experten-Slot zählt) oder reiner **Multi-Slot-/2-Stage-Pipeline-Betrieb** (beide GPUs arbeiten ohnehin parallel, der Helper schaltet sich dort automatisch ab).
+
+### 4. Weiterführende Dateien
 - **[`PERFORMANCE.md`](PERFORMANCE.md):** Komplette Performance-Referenzkarte, Arrow-Lake-ABBA-Studien (`#1218` & `#1236`), Long-Context- und Hybrid-Pack-Messwerte.
 - **[`MODELS-AND-EVALS.md`](MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen und Quant-Vergleiche.
 - **[`LOOP-HALLUCINATION-ANALYSIS.md`](LOOP-HALLUCINATION-ANALYSIS.md):** Vollständige Postmortem- & Bisektions-Analyse zu Looped-DeepSeek-Halluzinationen und Draft-Acceptance-Einbrüchen (inkl. PR #1332/#1333, Stufen 0–4, Tail-Masse-Beweis und Diagnose-Playbook).
