@@ -497,6 +497,12 @@ const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t b
     return dst;
 }
 
+void PeerExperts::flush_fetch() {
+    if (!fetch_) return;
+    On on(device_);
+    (void) cudaStreamQuery(fetch_);
+}
+
 bool PeerExperts::fetched(int64_t expert) const {
     for (int s = 0; s < scratch_used_; ++s)
         if (scratch_[(size_t) s] == expert) return true;
@@ -554,6 +560,51 @@ bool PeerExperts::run_fetched(std::string& err) {
                                            d_q8_, d_scratch_, d_out_, s, fetched_groups_);
     basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
     launched_rows_ += fetched_rows_;
+    queued_ = true;
+    fetched_groups_ = fetched_rows_ = 0;
+    return true;
+}
+
+void PeerExperts::reset_fetch() {
+    if (queued_) {
+        std::string ignored;
+        (void) idle(ignored);
+    }
+    scratch_used_ = 0;
+    fetched_groups_ = fetched_rows_ = 0;
+}
+
+bool PeerExperts::run_fetched_direct(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k,
+                                     const int32_t* ids, const int32_t* kind, std::string& err) {
+    if (scratch_used_ == 0) return true;
+    if (queued_ && !idle(err)) return false;
+    const int64_t cap = n_tok * k;
+    if (cap <= 0 || cap > g_cap) {
+        err = "peer experts: window too large";
+        return false;
+    }
+    armed_tok_ = n_tok;
+    armed_k_ = k;
+    armed_L_ = L;
+    if (!plan_fetched(ids, cap, kind, err)) return false;
+    if (fetched_rows_ == 0) return true;
+    On on(device_);
+    if (fetch_) (void) cudaStreamQuery(fetch_);   // submit the H2D copies now before queuing compute
+    if (x != x_host_) {
+        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
+        x_host_ = x;
+    }
+    const cudaStream_t s = stream_;
+    Meta* dm = (Meta*) d_fplan_;
+    // Quantize mapped activations and copy the fetched plan on `stream_` concurrently with `fetch_` H2D DMA.
+    basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, fplan_map_, d_fplan_, (int) (sizeof(Meta) / 4), s);
+    if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
+    basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, fetched_groups_, fetched_rows_,
+                                           d_q8_, d_scratch_, d_out_, s, fetched_groups_);
+    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+    (void) cudaStreamQuery(s);
+    launched_rows_ = fetched_rows_;
+    launched_direct_ = true;
     queued_ = true;
     fetched_groups_ = fetched_rows_ = 0;
     return true;

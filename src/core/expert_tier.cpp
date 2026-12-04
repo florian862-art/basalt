@@ -52,6 +52,7 @@ ExpertTier::~ExpertTier() {
     if (copy_stream_) cudaStreamSynchronize(copy_stream_);
     if (out_stream_) cudaStreamSynchronize(out_stream_);
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+    split_peer_.reset();   // drain partner GPU fetch/compute streams before unpinning & freeing ram_ below
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
@@ -329,6 +330,29 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     }
     if (!ok) err = s_.name + ": a second card cannot open: " + pe;
     return ok;
+}
+
+bool ExpertTier::open_split_fetch_peer(int peer_device, int n_slots, std::string& err) {
+    if (!peers_.empty() || peer_device < 0 || n_slots <= 0) return true;
+    int main_dev = 0;
+    cudaGetDevice(&main_dev);
+    if (peer_device == main_dev) return true;
+    uint64_t max_blob = 0;
+    for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
+    if (max_blob == 0) return true;
+    auto p = std::make_unique<core::PeerExperts>();
+    std::string pe;
+    if (!p->open_plain(peer_device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe) ||
+        !p->open_scratch(n_slots, max_blob, pe)) {
+        err = s_.name + ": split fetch peer on GPU " + std::to_string(peer_device) + ": " + pe;
+        return false;
+    }
+    const core::DeviceRates r0 = core::device_rates(main_dev);
+    const core::DeviceRates r1 = core::device_rates(peer_device);
+    split_link0_ = r0.link_bytes > 0 ? r0.link_bytes : 1.0;
+    split_link1_ = r1.link_bytes > 0 ? r1.link_bytes : 1.0;
+    split_peer_ = std::move(p);
+    return true;
 }
 
 // Every card is open with its share's buffers, so its room is what its slots will get.
@@ -1260,9 +1284,11 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
-    core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
-    const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
-    const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
+    core::PeerExperts* pc =
+        !peers_.empty() ? peer_for(layer) : (split_peer_enabled_.load(std::memory_order_relaxed) ? split_peer_.get() : nullptr);
+    if (peers_.empty() && pc) pc->reset_fetch();
+    const double link0 = !peers_.empty() ? ((size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0) : split_link0_;
+    const double link1 = !peers_.empty() ? ((size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0) : split_link1_;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const uint64_t bytes = s_.layers[(size_t) layer].blob_bytes;
     // Pick eligible RAM misses to fetch over PCIe. When per-expert token counts are available (speculative/batch
@@ -1294,6 +1320,8 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
         }
         return true;
     };
+    const bool split_only = peers_.empty() && pc != nullptr;
+    int main_want = split_only ? std::max(0, left - far) : 0;
     int started = 0;
     int far_started = 0;
     int scratch_used = 0;
@@ -1302,8 +1330,13 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
         const int i = order[idx];
         --left;
         const bool admit = !use_scratch || earns_slot(i);
-        if (far > 0) {
-            if (admit) {
+        // In split_only mode (scratch-only partner GPU without permanent peer homes), send the hottest/highest-nt misses
+        // to the main card first (1 PCIe copy directly into permanent VRAM) and route the remaining `far` misses to the
+        // partner GPU's non-evicting scratch without a second background `claim(later=true)` copy (avoids doubling DDR5
+        // traffic and prevents synchronous `land()` stalls between passes of a 2-pass looped core).
+        const bool send_far = far > 0 && (!split_only || main_want <= 0);
+        if (send_far) {
+            if (!split_only && admit) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
             }
@@ -1318,6 +1351,7 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
                 lk.dev[i] = slot_ptr(slot);
                 lk.host[i] = nullptr;
                 ++started;
+                if (main_want > 0) --main_want;
             } else if (use_scratch && scratch_used < fetch_scratch_cap_) {
                 if (!waited_scratch && fetch_scratch_released_) {
                     cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_, 0);
@@ -1330,6 +1364,10 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
                 ++started;
+                if (main_want > 0) --main_want;
+            } else if (split_only && far > 0 && (lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], bytes)) != nullptr) {
+                --far;
+                ++far_started;
             } else {
                 continue;
             }
@@ -1344,6 +1382,7 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
+    if (far_started > 0) pc->flush_fetch();
     if (started > 0 || far_started > 0) {
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;

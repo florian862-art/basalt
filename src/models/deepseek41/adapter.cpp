@@ -95,6 +95,7 @@ public:
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        else if (a == "--split-peer-fetch") o.split_peer_fetch = std::atoi(args.next("--split-peer-fetch"));
         else return false;
         return true;
     }
@@ -118,6 +119,11 @@ public:
         }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
+            return 2;
+        }
+        if (o.split_peer_fetch < 0 || o.split_peer_fetch > 8) {
+            basalt::log::error("basalt deepseek41", "--split-peer-fetch %d: 0 (off, default) or 1..8 scratch slots",
+                               o.split_peer_fetch);
             return 2;
         }
         core::ModelFile file;

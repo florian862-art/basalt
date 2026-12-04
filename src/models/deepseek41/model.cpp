@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/model.hpp"
 
@@ -286,6 +287,17 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     };
     s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
     return s;
+}
+
+uint64_t DsModel::split_peer_reserve_bytes() const {
+    const int n_slots = split_peer_fetch_slots();
+    if (cards() != 2 || card_device(0) == card_device(1) || n_slots <= 0) return 0;
+    uint64_t max_blob = 0;
+    for (const ExpertLayer& e : pack_.experts) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
+    if (max_blob == 0) return 0;
+    const uint64_t stride = (max_blob + 255) / 256 * 256;
+    return (uint64_t) n_slots * stride +
+           core::PeerExperts::device_overhead_bytes(pack_.geo.n_embd, pack_.geo.n_ff_exp) + (4ull << 20);
 }
 
 prefillp::Dims DsModel::prompt_dims() const {
@@ -683,7 +695,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
         const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin +
+                              split_peer_reserve_bytes();
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     if (r.ok()) r = sessions.front()->prepare();
@@ -711,6 +724,21 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+    }
+    const int split_slots = split_peer_fetch_slots();
+    if (cards() == 2 && card_device(0) != card_device(1) && split_slots > 0) {
+        for (int c = 0; c < 2; ++c) {
+            if (!shared_tier_[(size_t) c].tier) continue;
+            core::OnDevice here(card_device(c));
+            const int peer_dev = card_device(1 - c);
+            std::string pe;
+            if (shared_tier_[(size_t) c].tier->open_split_fetch_peer(peer_dev, split_slots, pe)) {
+                basalt::log::info("basalt deepseek41", "split decode peer-fetch: card %d (GPU %d) -> partner GPU %d (%d scratch slots)",
+                                  c, card_device(c), peer_dev, split_slots);
+            } else {
+                basalt::log::warn("basalt deepseek41", "split decode peer-fetch disabled for card %d: %s", c, pe.c_str());
+            }
+        }
     }
     if (engram_ && engram_->ram_bytes() > 0) {
         const auto t0 = std::chrono::steady_clock::now();

@@ -90,6 +90,8 @@ public:
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
+    /// Resets scratch slot allocation for a scratch-only share that skips arm()/raise() (draining any in-flight work first).
+    void reset_fetch();
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
     int scratch_free() const { return (int) scratch_.size() - scratch_used_; }
     /// Wait for the previous share before submitting peer copies.
@@ -104,9 +106,16 @@ public:
     /// stream of its own; the slot, or null when none is free.  The armed share's next `raise` plans the expert's entries
     /// where kind is 3, and `run_fetched` queues them behind the copies.
     const uint8_t* fetch(int64_t expert, const uint8_t* src, uint64_t bytes);
+    /// Submits queued `fetch()` H2D copies to the partner GPU hardware immediately without waiting.
+    void flush_fetch();
     /// Queues the entries the last `raise` planned in scratch slots behind their copies and the share: the grouped kernels
     /// over the share's activations, the scatter into open_plain's rows.  `finish` waits for them too.
     bool run_fetched(std::string& err);
+    /// Scratch-only share without arm()/raise(): quantizes mapped `x` [n_tok][n_embd] and uploads the fetched plan
+    /// concurrently with the in-flight `fetch()` copies, waits on `fetch_ev_`, runs the grouped kernels (`L`), and
+    /// scatters into open_plain's rows. `finish` waits for them. Zero work when nothing was fetched.
+    bool run_fetched_direct(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k,
+                            const int32_t* ids, const int32_t* kind, std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
     void close();

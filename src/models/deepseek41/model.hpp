@@ -158,6 +158,10 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// Split-mode decode peer-fetch scratch slots opened on the idle partner GPU (0 = off, set via --split-peer-fetch N).
+    int split_peer_fetch_slots() const { return tiers_.split_peer_fetch; }
+    /// Device bytes reserved on each split card for the partner card's decode peer-fetch scratch and buffers.
+    uint64_t split_peer_reserve_bytes() const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
