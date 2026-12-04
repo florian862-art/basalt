@@ -140,13 +140,7 @@ public:
         const bool opened = !o.model.empty() && file.open(o.model, err);
         const bool drafter = opened && file.find("dspark/gguf") != nullptr;
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
-        // a token file drafts in its place
-        if (!o.loop_adapter.empty() && o.loop_passes >= 2 && o.spec_oracle.empty()) {
-            if (o.spec_given && o.spec >= 2)
-                basalt::log::warn("basalt deepseek41", "--loop-adapter disables DSpark speculative drafting (--spec forced to 0)");
-            o.spec = 0;
-            o.spec_given = true;
-        }
+        // a token file drafts in its place. Looped mode supports DSpark and --suffix-draft natively (lossless verify).
         if (!o.spec_given) {
             o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
             if (opened && !drafter)
