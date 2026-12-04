@@ -145,6 +145,13 @@ uint64_t total_physical_memory() {
 #endif
 }
 
+namespace {
+// `avail` less the CMA pageblocks (see HostMemory::pinnable)
+uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
+    return avail - std::min(avail, std::max(cma_free, cma_total));
+}
+}  // namespace
+
 #if defined(_WIN32)
 namespace {
 /// The two figures the sizing reads, from one query: available and total physical RAM in bytes. Both are 0 when the
@@ -163,6 +170,7 @@ uint64_t os_available_memory() {
     memory_status(avail, total);
     return avail;
 }
+uint64_t os_pinnable_memory() { return os_available_memory(); }
 }  // namespace
 #else
 namespace {
@@ -178,6 +186,9 @@ uint64_t meminfo_bytes(const char* key) {
 
 // The OS's own reading, before a container limit lowers it (available_memory).
 uint64_t os_available_memory() { return meminfo_bytes("MemAvailable"); }
+uint64_t os_pinnable_memory() {
+    return less_cma(os_available_memory(), meminfo_bytes("CmaFree"), meminfo_bytes("CmaTotal"));
+}
 }  // namespace
 #endif
 
@@ -278,22 +289,33 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
         // no container limit tighter than it.
         const uint64_t avail = os_available_memory();
         if (avail == 0) return false;
-        m.available = avail;
+        m.available = m.pinnable = avail;
         m.cgroup_limit = ~0ull;
         return true;
     }
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
     std::ifstream info(meminfo);
     std::string line;
-    uint64_t bytes = 0;
+    uint64_t bytes = 0, cma_free = 0, cma_total = 0, mem_free = 0;
     while (std::getline(info, line)) {
         std::istringstream fields(line);
         std::string key, unit;
         uint64_t value = 0;
-        if (fields >> key >> value >> unit && key == "MemAvailable:" && unit == "kB" &&
-            value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = value * 1024;
+        if (fields >> key >> value >> unit && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) {
+            if (key == "MemAvailable:") bytes = value * 1024;
+            else if (key == "CmaFree:") cma_free = value * 1024;
+            else if (key == "CmaTotal:") cma_total = value * 1024;
+            else if (key == "MemFree:") mem_free = value * 1024;
+        }
     }
     if (bytes == 0) return false;
+    // A long-term pin moves its pages out of CMA pageblocks, so neither their free pages nor the cache MemAvailable
+    // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger (a CmaTotal of 0
+    // beside free CMA pages is reported too).
+    m.pinnable = less_cma(bytes, cma_free, cma_total);
+    m.free = mem_free;
+    m.cma_free = cma_free;
+    m.cma_total = cma_total;
     // The tightest cgroup limit of this process's group and its ancestors.  A group whose path is not visible here
     // (a container's own cgroup namespace shows its group as the mount's root) is read at that root; a group without
     // a readable limit has none of its own.  No cgroup file or line: MemAvailable alone.
@@ -366,12 +388,18 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
         }
     }
     m.available = bytes;
+    m.pinnable = std::min(m.pinnable, bytes);
     return true;
 }
 
 uint64_t available_memory() {
     HostMemory m;
     return host_available_memory(m) ? m.available : os_available_memory();
+}
+
+uint64_t pinnable_memory() {
+    HostMemory m;
+    return host_available_memory(m) ? m.pinnable : os_pinnable_memory();
 }
 
 namespace {
@@ -382,10 +410,14 @@ uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
-uint64_t ram_budget(bool* known) {
-    const uint64_t avail = available_memory();
-    if (known) *known = avail > 0;
-    if (avail == 0) return UINT64_MAX;
+uint64_t ram_budget(bool* known, bool pinned) {
+    HostMemory m;
+    const bool read = host_available_memory(m);
+    const uint64_t avail =
+        read ? (pinned ? m.pinnable : m.available) : pinned ? os_pinnable_memory() : os_available_memory();
+    const bool reading = read || os_available_memory() > 0;   // a pinnable 0 is a reading
+    if (known) *known = reading;
+    if (!reading) return UINT64_MAX;
     const uint64_t reserve = ram_reserve();
     return avail > reserve ? avail - reserve : 0;
 }
@@ -803,6 +835,15 @@ void advise_hugepages(void* p, uint64_t bytes) {
     (void) bytes;
 #else
     (void) madvise(p, (size_t) bytes, MADV_HUGEPAGE);
+#endif
+}
+
+void advise_no_hugepages(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    (void) p;
+    (void) bytes;
+#else
+    if (p != nullptr && bytes > 0) (void) madvise(p, (size_t) bytes, MADV_NOHUGEPAGE);
 #endif
 }
 
