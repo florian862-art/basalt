@@ -1,0 +1,434 @@
+{
+  "schema_version": 2,
+  "profile": "Intel Core Ultra 7 270K Plus (8P+16E) + 2x RTX 5070 Ti 16GB @ 300W + 183 GiB DDR5",
+  "reference_tag": "consolidated-2026-12-04-v2",
+  "reference_commit": "b7a7fa2c",
+  "updated": "2026-12-04",
+  "hardware": {
+    "expected_gpus": 2,
+    "p_cores": 8,
+    "e_cores": 16,
+    "expected_auto_workers": 15,
+    "expected_ecore_workers": 16,
+    "host_core_id": 0
+  },
+  "config_invariants": {
+    "engine": {
+      "pool-affinity": "auto",
+      "pool-workers": 15,
+      "min_ram_reserve_mib": 6144,
+      "min_peer_reserve_mib": 300
+    },
+    "models": {
+      "qwen3.8-flash-next-nvfp4-nvfp4": {
+        "gpu-mode": "peer",
+        "kv": "int8",
+        "min_parallel": 3,
+        "min_spec": 8,
+        "min_vram_reserve_mib": 256,
+        "min_conversation_cache_mib": 4096
+      },
+      "hy4-flash-nvfp4": {
+        "gpu-mode": "split",
+        "kv": "fp8",
+        "min_parallel": 2,
+        "min_spec": 8,
+        "min_vram_reserve_mib": 256
+      },
+      "ernie-5.5-flash-preview-mxfp4": {
+        "gpu-mode": "split",
+        "kv": "fp8",
+        "min_parallel": 2,
+        "min_spec": 8,
+        "min_vram_reserve_mib": 256,
+        "min_ram_reserve_mib": 6144
+      },
+      "DeepSeek-V4.1-Flash-1017": {
+        "gpu-mode": "split",
+        "kv": "fp8",
+        "min_max_running": 3,
+        "min_spec": 8,
+        "min_vram_reserve_mib": 256
+      }
+    }
+  },
+  "gpu_parity": {
+    "ds41_router_parity": {
+      "pr": "#970",
+      "required_pattern": "router_parity: ok",
+      "max_t1_us": 9.0,
+      "ref_t1_us": 5.94,
+      "max_t4096_us": 2600.0,
+      "ref_t4096_us": 1957.62
+    },
+    "ernie55_kernels_parity": {
+      "pr": "#1241",
+      "required_pattern": "ok|PASS|0 fail"
+    },
+    "hy4flash_kernels_parity": {
+      "pr": "#1141",
+      "required_pattern": "ok|PASS|0 fail"
+    },
+    "native_grouped_parity": {
+      "pr": "#1239",
+      "required_pattern": "ok|PASS|0 fail"
+    },
+    "prefill_layout_test": {
+      "pr": "#1227",
+      "required_pattern": "ok|PASS|0 fail"
+    }
+  },
+  "bench_scenarios": {
+    "qwen38_1gpu_auto15": {
+      "prs": ["#1223", "#1227", "#1218", "#970"],
+      "model": "/models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "fixtures": "/work/data/bench",
+      "cuda_visible_devices": "0",
+      "bench_args": ["--gpu", "0", "-t", "conv,struct,prose", "-p", "16384", "-r", "1", "-o", "json", "--seed", "42"],
+      "engine_args": ["--kv", "int8", "--expert-cache", "1200", "--vram-reserve-mib", "300", "--adapt-every", "0", "--adapt-swaps", "0", "--pool-affinity", "auto", "--pool-workers", "15"],
+      "gates": {
+        "tg conv": {
+          "ms_per_window": { "ref": 41.27, "warn_max": 44.5, "fail_max": 48.0 },
+          "tok_s": { "ref": 64.04, "warn_min": 59.0, "fail_min": 54.0 }
+        },
+        "tg struct": {
+          "ms_per_window": { "ref": 98.51, "warn_max": 106.0, "fail_max": 114.0 },
+          "tok_s": { "ref": 79.17, "warn_min": 73.0, "fail_min": 67.0 }
+        },
+        "tg prose": {
+          "ms_per_window": { "ref": 36.98, "warn_max": 40.0, "fail_max": 43.0 },
+          "tok_s": { "ref": 62.04, "warn_min": 57.0, "fail_min": 52.0 }
+        },
+        "pp16384": {
+          "engine_tok_s": { "ref": 2796.2, "warn_min": 2500.0, "fail_min": 2200.0 }
+        }
+      }
+    },
+    "hy4_q5k_split_auto15": {
+      "prs": ["#1140", "#1141", "#1225", "#1239", "#1218"],
+      "model": "/models/Hy4-flash-Hybrid-25L-Q5_K-16L-Q4_K-Q5_K.basalt",
+      "fixtures": "/work/data/bench/hy4flash",
+      "cuda_visible_devices": "0,1",
+      "bench_args": ["--gpu", "1,0", "--gpu-mode", "split", "-t", "conv,struct,prose", "-p", "16384", "-r", "1", "-o", "json", "--seed", "42"],
+      "engine_args": ["--kv", "fp8", "--vram-reserve-mib", "256", "--diag-tier-ram", "512", "--diag-tier-vram", "100", "--diag-tier-frozen", "--pool-affinity", "auto", "--pool-workers", "15"],
+      "gates": {
+        "tg conv": {
+          "ms_per_window": { "ref": 58.73, "warn_max": 64.5, "fail_max": 71.0 },
+          "tok_s": { "ref": 36.09, "warn_min": 32.5, "fail_min": 29.0 }
+        },
+        "tg struct": {
+          "ms_per_window": { "ref": 161.12, "warn_max": 175.0, "fail_max": 190.0 },
+          "tok_s": { "ref": 39.43, "warn_min": 35.5, "fail_min": 32.0 }
+        },
+        "tg prose": {
+          "ms_per_window": { "ref": 44.60, "warn_max": 48.5, "fail_max": 53.0 },
+          "tok_s": { "ref": 35.03, "warn_min": 32.0, "fail_min": 29.0 }
+        },
+        "pp16384": {
+          "engine_tok_s": { "ref": 1834.1, "warn_min": 1680.0, "fail_min": 1520.0 }
+        }
+      }
+    },
+    "ernie55_split_auto15": {
+      "prs": ["#1140", "#1142", "#1241", "core-reclaim", "#1218"],
+      "model": "/models/ERNIE-5.5-Flash-Preview-MXFP4.basalt",
+      "fixtures": "/work/data/bench/ernie55",
+      "cuda_visible_devices": "0,1",
+      "bench_args": ["--gpu", "0,1", "--gpu-mode", "split", "-t", "conv,prose", "-p", "16384", "-r", "1", "-o", "json", "--seed", "42"],
+      "engine_args": ["--kv", "fp8", "--vram-reserve-mib", "256", "--ram-reserve-mib", "8192", "--pool-affinity", "auto", "--pool-workers", "15"],
+      "gates": {
+        "tg conv": {
+          "tok_s": { "ref": 45.6, "warn_min": 39.0, "fail_min": 34.0 }
+        },
+        "tg prose": {
+          "tok_s": { "ref": 52.0, "warn_min": 44.0, "fail_min": 38.0 }
+        },
+        "pp16384": {
+          "engine_tok_s": { "ref": 1253.0, "warn_min": 1080.0, "fail_min": 950.0 }
+        }
+      }
+    },
+    "deepseek41_split_auto15": {
+      "prs": ["#1190", "#1140", "#970", "#1218"],
+      "model": "/models/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
+      "fixtures": "/work/data/bench/deepseek41",
+      "cuda_visible_devices": "0,1",
+      "bench_args": ["--gpu", "1,0", "--gpu-mode", "split", "-t", "conv,prose", "-p", "16384", "-r", "1", "-o", "json", "--seed", "42"],
+      "engine_args": ["--kv", "fp8", "--vram-reserve-mib", "256", "--ram-reserve-mib", "6144", "--pool-affinity", "auto", "--pool-workers", "15"],
+      "gates": {
+        "tg conv": {
+          "tok_s": { "ref": 54.0, "warn_min": 46.0, "fail_min": 40.0 }
+        },
+        "tg prose": {
+          "tok_s": { "ref": 53.0, "warn_min": 45.0, "fail_min": 39.0 }
+        },
+        "pp16384": {
+          "engine_tok_s": { "ref": 2200.0, "warn_min": 1850.0, "fail_min": 1600.0 }
+        }
+      }
+    }
+  },
+  "live_models": {
+    "qwen38_peer_serve": {
+      "prs": ["#1223", "#1227", "#1218", "#970", "#1116"],
+      "tier": "live-smoke",
+      "cuda_visible_devices": "0,1",
+      "model_config": {
+        "model": "/models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+        "alias": "qwen3.8-flash-next-nvfp4-nvfp4",
+        "gpu": "0,1",
+        "gpu-mode": "peer",
+        "prefill": "auto",
+        "resident-experts": true,
+        "max-context": 262144,
+        "kv": "int8",
+        "fit-max-tokens": true,
+        "parallel": 3,
+        "spec": 8,
+        "vram-reserve-mib": 300,
+        "conversation-cache-mib": 4096,
+        "conversation-cache-slots": 4,
+        "conversation-cache-min-free-mib": 8192
+      },
+      "engine_config": {
+        "pool-affinity": "auto",
+        "pool-workers": 15,
+        "peer-reserve-mib": 350,
+        "ram-reserve-mib": 8192
+      },
+      "invariants": {
+        "expected_gpus": 2,
+        "expected_pool_workers": 15,
+        "require_kernel_cpu_pinning_excl_cpu0": true,
+        "min_batch_slots": 3,
+        "expected_kv": "int8",
+        "min_vram_free_mib": 180,
+        "min_expert_slots": 7000,
+        "require_zero_spill": true,
+        "min_conversation_cache_mib": 4096,
+        "require_prefix_cache_reuse": true,
+        "forbid_log_patterns": ["places no worker within a core set", "OOM", "out of memory"]
+      },
+      "perf": {
+        "parallel_n": 3,
+        "prefill_tokens": 16000,
+        "prefill_tok_s": { "ref": 2796.0, "warn_min": 2300.0, "fail_min": 1950.0 },
+        "solo_decode_tok_s": { "ref": 145.0, "warn_min": 110.0, "fail_min": 90.0 },
+        "parallel_agg_tok_s": { "ref": 170.0, "warn_min": 115.0, "fail_min": 85.0 }
+      }
+    },
+    "hy4_q5k_split_serve": {
+      "prs": ["#1140", "#1141", "#1225", "#1239", "#1218"],
+      "tier": "live-smoke",
+      "cuda_visible_devices": "0,1",
+      "model_config": {
+        "model": "/models/Hy4-flash-Hybrid-25L-Q5_K-16L-Q4_K-Q5_K.basalt",
+        "alias": "hy4-flash-nvfp4",
+        "gpu": "1,0",
+        "gpu-mode": "split",
+        "max-context": 262144,
+        "kv": "fp8",
+        "fit-max-tokens": true,
+        "parallel": 2,
+        "spec": 8,
+        "vram-reserve-mib": 256,
+        "conversation-cache-mib": 4096,
+        "conversation-cache-slots": 4,
+        "conversation-cache-min-free-mib": 8192
+      },
+      "engine_config": {
+        "pool-affinity": "auto",
+        "pool-workers": 15,
+        "peer-reserve-mib": 350,
+        "ram-reserve-mib": 8192
+      },
+      "invariants": {
+        "expected_gpus": 2,
+        "expected_pool_workers": 15,
+        "require_kernel_cpu_pinning_excl_cpu0": true,
+        "min_batch_slots": 2,
+        "expected_kv": "fp8",
+        "min_vram_free_mib": 140,
+        "require_zero_spill": true,
+        "require_log_patterns": ["CPU pool 15 workers"],
+        "forbid_log_patterns": ["invalid resource handle", "places no worker within a core set", "OOM"]
+      },
+      "perf": {
+        "parallel_n": 2,
+        "prefill_tokens": 16000,
+        "prefill_tok_s": { "ref": 1834.0, "warn_min": 1500.0, "fail_min": 1300.0 },
+        "solo_decode_tok_s": { "ref": 52.0, "warn_min": 35.0, "fail_min": 28.0 },
+        "parallel_agg_tok_s": { "ref": 62.0, "warn_min": 42.0, "fail_min": 32.0 }
+      }
+    },
+    "ernie55_split_batch2_serve": {
+      "prs": ["#1140", "#1142", "#1241", "#1250-guard", "core-reclaim", "#1218"],
+      "tier": "live-smoke",
+      "cuda_visible_devices": "0,1",
+      "model_config": {
+        "model": "/models/ERNIE-5.5-Flash-Preview-MXFP4.basalt",
+        "alias": "ernie-5.5-flash-preview-mxfp4",
+        "gpu": "0,1",
+        "gpu-mode": "split",
+        "max-context": 262144,
+        "kv": "fp8",
+        "fit-max-tokens": true,
+        "parallel": 2,
+        "spec": 8,
+        "vram-reserve-mib": 256,
+        "ram-reserve-mib": 8192,
+        "conversation-cache-mib": 4096,
+        "conversation-cache-slots": 4,
+        "conversation-cache-min-free-mib": 12288
+      },
+      "engine_config": {
+        "pool-affinity": "auto",
+        "pool-workers": 15,
+        "peer-reserve-mib": 350,
+        "ram-reserve-mib": 8192
+      },
+      "invariants": {
+        "expected_gpus": 2,
+        "expected_pool_workers": 15,
+        "require_kernel_cpu_pinning_excl_cpu0": true,
+        "min_batch_slots": 2,
+        "expected_kv": "fp8",
+        "min_vram_free_mib": 140,
+        "require_zero_spill": true,
+        "forbid_log_patterns": ["places no worker within a core set", "OOM", "out of memory"]
+      },
+      "perf": {
+        "parallel_n": 2,
+        "prefill_tokens": 32000,
+        "long_ctx_tokens": 115000,
+        "prefill_tok_s": { "ref": 1215.0, "warn_min": 950.0, "fail_min": 780.0 },
+        "solo_decode_tok_s": { "ref": 48.0, "warn_min": 38.0, "fail_min": 32.0 },
+        "parallel_agg_tok_s": { "ref": 54.0, "warn_min": 40.0, "fail_min": 33.0 },
+        "long_ctx_prefill_tok_s": { "ref": 989.0, "warn_min": 780.0, "fail_min": 650.0 },
+        "long_ctx_decode_tok_s": { "ref": 44.0, "warn_min": 35.0, "fail_min": 29.0 }
+      }
+    },
+    "deepseek41_split_kvpool_serve": {
+      "prs": ["#1190", "#1140", "#970", "#1218"],
+      "tier": "live-smoke",
+      "cuda_visible_devices": "0,1",
+      "model_config": {
+        "model": "/models/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
+        "alias": "DeepSeek-V4.1-Flash-1017",
+        "gpu": "1,0",
+        "gpu-mode": "split",
+        "max-context": 262144,
+        "kv": "fp8",
+        "fit-max-tokens": true,
+        "max-running": 3,
+        "spec": 8,
+        "vram-reserve-mib": 256,
+        "ram-reserve-mib": 6144,
+        "conversation-cache-mib": 1536,
+        "conversation-cache-slots": 4,
+        "conversation-cache-min-free-mib": 10240
+      },
+      "engine_config": {
+        "pool-affinity": "auto",
+        "pool-workers": 15,
+        "peer-reserve-mib": 350,
+        "ram-reserve-mib": 8192
+      },
+      "invariants": {
+        "expected_gpus": 2,
+        "expected_pool_workers": 15,
+        "require_kernel_cpu_pinning_excl_cpu0": true,
+        "min_batch_slots": 3,
+        "expected_kv": "fp8",
+        "min_vram_free_mib": 140,
+        "forbid_log_patterns": ["places no worker within a core set", "OOM", "out of memory"]
+      },
+      "perf": {
+        "parallel_n": 3,
+        "prefill_tokens": 16000,
+        "prefill_tok_s": { "ref": 2314.0, "warn_min": 1800.0, "fail_min": 1550.0 },
+        "solo_decode_tok_s": { "ref": 52.0, "warn_min": 42.0, "fail_min": 35.0 },
+        "parallel_agg_tok_s": { "ref": 60.0, "warn_min": 44.0, "fail_min": 35.0 }
+      }
+    },
+    "hy4_q5k_peer_serve": {
+      "prs": ["#1140", "#1141", "#1239", "#1218"],
+      "tier": "live-full",
+      "cuda_visible_devices": "0,1",
+      "model_config": {
+        "model": "/models/Hy4-flash-Hybrid-25L-Q5_K-16L-Q4_K-Q5_K.basalt",
+        "alias": "hy4-flash-peer",
+        "gpu": "0,1",
+        "gpu-mode": "peer",
+        "max-context": 262144,
+        "kv": "fp8",
+        "fit-max-tokens": true,
+        "parallel": 1,
+        "spec": 8,
+        "vram-reserve-mib": 256,
+        "conversation-cache-mib": 4096,
+        "conversation-cache-slots": 4,
+        "conversation-cache-min-free-mib": 8192
+      },
+      "engine_config": {
+        "pool-affinity": "auto",
+        "pool-workers": 15,
+        "peer-reserve-mib": 350,
+        "ram-reserve-mib": 8192
+      },
+      "invariants": {
+        "expected_gpus": 2,
+        "expected_pool_workers": 15,
+        "require_kernel_cpu_pinning_excl_cpu0": true,
+        "min_batch_slots": 1,
+        "expected_kv": "fp8",
+        "min_vram_free_mib": 140,
+        "forbid_log_patterns": ["invalid resource handle", "places no worker within a core set"]
+      },
+      "perf": {
+        "parallel_n": 1,
+        "prefill_tokens": 16000,
+        "prefill_tok_s": { "ref": 1600.0, "warn_min": 1350.0, "fail_min": 1150.0 },
+        "solo_decode_tok_s": { "ref": 46.0, "warn_min": 34.0, "fail_min": 28.0 },
+        "parallel_agg_tok_s": { "ref": 46.0, "warn_min": 34.0, "fail_min": 28.0 }
+      }
+    },
+    "qwen38_ecores_pin_check": {
+      "prs": ["#1218"],
+      "tier": "live-full",
+      "cuda_visible_devices": "0",
+      "model_config": {
+        "model": "/models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+        "alias": "qwen3.8-ecores-check",
+        "gpu": "0",
+        "prefill": "auto",
+        "resident-experts": true,
+        "max-context": 32768,
+        "kv": "int8",
+        "parallel": 1,
+        "spec": 8,
+        "vram-reserve-mib": 300
+      },
+      "engine_config": {
+        "pool-affinity": "e-cores",
+        "ram-reserve-mib": 8192
+      },
+      "invariants": {
+        "expected_gpus": 1,
+        "expected_pool_workers": 16,
+        "require_kernel_cpu_pinning_ecores_only": true,
+        "min_batch_slots": 1,
+        "expected_kv": "int8",
+        "min_vram_free_mib": 180,
+        "forbid_log_patterns": ["places no worker within a core set"]
+      },
+      "perf": {
+        "parallel_n": 1,
+        "prefill_tokens": 8000,
+        "prefill_tok_s": { "ref": 2600.0, "warn_min": 2100.0, "fail_min": 1800.0 },
+        "solo_decode_tok_s": { "ref": 60.0, "warn_min": 50.0, "fail_min": 42.0 },
+        "parallel_agg_tok_s": { "ref": 60.0, "warn_min": 50.0, "fail_min": 42.0 }
+      }
+    }
+  }
+}
