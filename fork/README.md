@@ -83,4 +83,5 @@ Saubere Idle-CPU-ABBA-Messungen auf dem Core Ultra 7 270K Plus (`8P+16E`) zeigen
 
 ### 3. Weiterführende Dateien
 - **[`PERFORMANCE.md`](PERFORMANCE.md):** Komplette Performance-Referenzkarte, Arrow-Lake-ABBA-Studien (`#1218` & `#1236`), Long-Context- und Hybrid-Pack-Messwerte.
+- **[`MODELS-AND-EVALS.md`](MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen und Quant-Vergleiche.
 - **[`regression-suite/README.md`](regression-suite/README.md):** Automatisierte 5-stufige Regressions- & Benchmark-Suite gegen feste Hardware-Baselines.
