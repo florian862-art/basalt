@@ -14,6 +14,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/core/weights.hpp"
 
 #include <cstdint>
@@ -190,13 +191,15 @@ public:
     /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`, or
     /// between runs (a successor set after `init` needs `reserve_hand_off` first).
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
+    /// Loop-adapter prompt-split phase (Full = default single-stage, Pass0 = CUDA0 pass 0, Tail = CUDA1/in-place passes 1..T-1 + coda).
+    void set_loop_stage(basalt::kernels::LoopStage stage) { loop_stage_ = stage; }
     /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
     bool reserve_hand_off(int64_t rows, std::string& err);
     /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor
     /// reports it - for its card to read the later layers too (`continue_in_place`) once the later stages are done.
     void set_keep_last(bool on) { keep_last_ = on; }
     /// The next run reads the rows this stage's own buffers hold (the chunk it kept), not tokens or a hand-off.
-    void continue_in_place() { rows_in_place_ = true; hand_in_ = nullptr; }
+    void continue_in_place() { rows_in_place_ = true; hand_in_ = nullptr; hand_anchor_in_ = nullptr; }
     /// A later stage: the hand-off buffer it read its last chunk from (pinned host, the stage before's), or null.
     const float* hand_in() const { return hand_in_; }
     /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, pinned host, null before any), and the rows of
@@ -214,12 +217,14 @@ private:
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    basalt::kernels::LoopStage loop_stage_ = basalt::kernels::LoopStage::Full;
     int64_t head_chunk_ = 0;
     Prefill* next_ = nullptr;
-    bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
-    bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
-    bool keep_last_ = false;            ///< set_keep_last
+    bool single_chunk_ = false;             ///< a later stage: the prompt is one chunk (set by the stage before)
+    const float* hand_in_ = nullptr;        ///< the previous stage's rows of the chunk being read (host, pinned)
+    const float* hand_anchor_in_ = nullptr; ///< Pass0 -> Tail loop anchor rows of the chunk (host, pinned)
+    bool rows_in_place_ = false;            ///< the next run's rows are in this stage's own buffers (continue_in_place)
+    bool keep_last_ = false;                ///< set_keep_last
 
     std::string next_err_;
     std::future<bool> next_run_;

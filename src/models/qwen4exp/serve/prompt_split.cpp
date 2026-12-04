@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/prompt_split.cpp - request prompt_split operations.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 
@@ -63,7 +64,9 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     ran = false;
     const auto t0 = Clock::now();
     const int64_t n_tok = b0 - a0, chunk = plan.chunk, head = plan.head;
+    const bool loop_split = basalt::kernels::loop_adapter().loaded();
     const int64_t lb = plan.cuts[0];
+    const int64_t stage0_le = loop_split ? basalt::kernels::loop_adapter().core_end : lb;
     // the last chunk's first cell, from the chunks the main card reads (the one it keeps)
     const std::vector<int64_t> part_chunks = serve_loans::chunk_list(n_tok, chunk, head);
     const int64_t c_last = b0 - (part_chunks.empty() ? 0 : part_chunks.back());
@@ -143,7 +146,10 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
                  basalt::core::session_copy_state(st->ss, *view, rt_.g, st->l0, st->l1, 0, a0,
                                                   [&](void* d, const void* sr, uint64_t nb) {
                                                       return st->state_in.copy(d, sr, nb, e);
-                                                  }, e);
+                                                  }, e, loop_split,
+                                                  [&](void* d, size_t dp, const void* sr, size_t sp, size_t w, size_t r) {
+                                                      return st->state_in.copy_2d(d, dp, sr, sp, w, r, e);
+                                                  });
         }
         for (PromptStage* st : run) ok = ok && st->state_in.wait(e);
         if (!ok) {
@@ -156,6 +162,7 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     // until the chain is set below
     for (PromptStage* st : run) {
         const basalt::core::OnDevice on(st->dev);
+        st->sp.set_loop_stage(loop_split ? basalt::kernels::LoopStage::Tail : basalt::kernels::LoopStage::Full);
         st->sp.set_stage(st->l0, st == &last ? -1 : st->l1, nullptr);
         if (!st->sp.relayout(chunk, st->buf, st->buf_bytes, e)) {
             give_back_all();
@@ -164,10 +171,11 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     }
     const double ms_setup = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     ran = true;
-    // the main card: layers [0, lb) of every chunk, handing each but the last on; the tier cards compute no
-    // rows of the main card's layers meanwhile
+    // the main card: layers [0, stage0_le) of every chunk (pass 0 with loop adapter), handing each but the last on;
+    // the tier cards compute no rows of the main card's layers meanwhile
     rt_.sp.set_peer_share(false);
-    rt_.sp.set_stage(0, lb, &run[0]->sp);
+    rt_.sp.set_loop_stage(loop_split ? basalt::kernels::LoopStage::Pass0 : basalt::kernels::LoopStage::Full);
+    rt_.sp.set_stage(0, stage0_le, &run[0]->sp);
     rt_.sp.set_keep_last(true);
     for (PromptStage* st : run) {
         st->sp.should_stop = rt_.sp.should_stop;
@@ -222,7 +230,10 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
             ok = ok && basalt::core::session_copy_state(*view, st->ss, rt_.g, st->l0, st->l1, a0, c_end,
                                                         [&](void* d, const void* sr, uint64_t nb) {
                                                             return st->state_back.copy(d, sr, nb, ce);
-                                                        }, ce);
+                                                        }, ce, loop_split,
+                                                        [&](void* d, size_t dp, const void* sr, size_t sp, size_t w, size_t r) {
+                                                            return st->state_back.copy_2d(d, dp, sr, sp, w, r, ce);
+                                                        });
         for (PromptStage* st : run) ok = ok && st->state_back.wait(ce);
         if (!ok) {
             if (ce.empty()) ce = "prompt split: a stage's state back to the main session";
@@ -302,9 +313,17 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     if (given && rt_.g.n_qsa_layers() > 0 && view->qsa_states[view->qsa_primary()].kv_mode == 1) {
         const basalt::core::OnDevice on0(0);
         const int64_t I = std::max<int64_t>(rt_.g.qsa_interval, 1);
-        for (PromptStage* st : run)
-            for (int64_t q = st->l0 / I; q < st->l1 / I; ++q)
+        if (loop_split) {
+            const auto& la = basalt::kernels::loop_adapter();
+            const int64_t q0 = la.core_end / I;
+            const int64_t q1 = rt_.g.n_layers / I + basalt::kernels::loop_extra_qsa_slots(la.core_start, la.core_end, I);
+            for (int64_t q = q0; q < q1; ++q)
                 basalt::kernels::kv_stream_reset(view->qsa_states[q].map, nullptr);
+        } else {
+            for (PromptStage* st : run)
+                for (int64_t q = st->l0 / I; q < st->l1 / I; ++q)
+                    basalt::kernels::kv_stream_reset(view->qsa_states[q].map, nullptr);
+        }
         if (cudaStreamSynchronize(nullptr) != cudaSuccess && ok) {
             ok = false;
             e = "prompt split: resetting the streamed K/V's residency";
@@ -319,7 +338,7 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     }
     const double ms_stages = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     // the draft layer's K/V of the last stage's rows, through this card's prompt path; then the last chunk's
-    // layers [lb, n_layers) here
+    // later layers (or loop Tail) here
     const auto td = Clock::now();
     for (const Relay& rl : relays) {
         if (!ok || !rt_.mtp_on) break;
@@ -330,11 +349,13 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     }
     relays.clear();
     const double ms_draft = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+    rt_.sp.set_loop_stage(loop_split ? basalt::kernels::LoopStage::Tail : basalt::kernels::LoopStage::Full);
     rt_.sp.set_stage(lb, -1, nullptr);
     if (ok) {
         rt_.sp.continue_in_place();
         ok = rt_.sp.run(ids + c_end, b_end - c_end, c_end, e);
     }
+    rt_.sp.set_loop_stage(basalt::kernels::LoopStage::Full);
     rt_.sp.set_stage(0, -1, nullptr);
     rt_.sp.set_peer_share(true);
     {
@@ -362,8 +383,16 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
             if (basalt::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) (void) cudaGetLastError();
         }
         char b[256];
-        std::snprintf(b, sizeof b, "%s%lld on CUDA%d, layers %lld-%lld", k ? ", " : "",
-                      (long long) (st1.chunks - st0[k].chunks), st.dev, (long long) st.l0, (long long) st.l1 - 1);
+        if (loop_split) {
+            const auto& la = basalt::kernels::loop_adapter();
+            const std::string ptxt = la.num_passes > 2 ? "1-" + std::to_string(la.num_passes - 1) : std::string("1");
+            std::snprintf(b, sizeof b, "%s%lld on CUDA%d, pass %s L%d-%d + coda L%d-%lld", k ? ", " : "",
+                          (long long) (st1.chunks - st0[k].chunks), st.dev, ptxt.c_str(), la.core_start, la.core_end - 1,
+                          la.core_end, (long long) rt_.g.n_layers - 1);
+        } else {
+            std::snprintf(b, sizeof b, "%s%lld on CUDA%d, layers %lld-%lld", k ? ", " : "",
+                          (long long) (st1.chunks - st0[k].chunks), st.dev, (long long) st.l0, (long long) st.l1 - 1);
+        }
         where += b;
         std::snprintf(b, sizeof b, "CUDA%d %lld lent slots, its stage %.0f ms, %lld experts streamed, %zu MiB free "
                       "after; ", st.dev, (long long) st.lent_slots, st1.ms_total - st0[k].ms_total,
@@ -377,7 +406,7 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
                       ms_copy, ms_draft, cards.c_str(), sm1.ms_total - sm0.ms_total,
                       (long long) (sm1.experts_streamed - sm0.experts_streamed));
     // the read's own timings move the next read's cut: the stage's chunks and work against the whole read
-    if (run.size() == 1) {
+    if (run.size() == 1 && !loop_split) {
         const PromptStage& st = *run[0];
         const int from = (int) st.l0;
         if (rt_.split_tuner.observe(from, (int) (st.sp.stats().chunks - st0[0].chunks),

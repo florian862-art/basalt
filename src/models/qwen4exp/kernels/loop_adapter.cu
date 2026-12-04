@@ -943,6 +943,10 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
     return nullptr;
 }
 
+void loop_adapter_free_device(int device) {
+    if (device >= 0 && device < kMaxDevices) g_stores[device].reset();
+}
+
 void loop_adapter_free() {
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoopAdapter{};
@@ -1092,7 +1096,8 @@ int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_int
     return n_core_qsa * (int64_t) la.extra_passes();
 }
 
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+std::vector<LoopStep> build_loop_schedule_stage_for(const LoopAdapter& la, int64_t n_layers, int64_t qsa_interval,
+                                                    int64_t layer_lo, int64_t layer_hi, LoopStage stage) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -1105,7 +1110,6 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
         else base_gdn[(size_t) l] = gi++;
     }
 
-    const LoopAdapter& la = g_pub;
     std::vector<LoopStep> out;
     if (!la.loaded()) {
         out.reserve((size_t) (layer_hi - layer_lo));
@@ -1118,6 +1122,69 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
             s.materialize_after = (l == n_layers - 1) || (l == layer_hi - 1 && layer_hi < n_layers);
             s.pending_before = (l > layer_lo);
             out.push_back(s);
+        }
+        return out;
+    }
+
+    if (stage == LoopStage::Pass0) {
+        const int64_t end = std::min<int64_t>(n_layers, (int64_t) la.core_end);
+        out.reserve((size_t) end);
+        for (int64_t l = 0; l < end; ++l) {
+            LoopStep s;
+            s.layer = l;
+            s.pass = 0;
+            s.gdn_slot = base_gdn[(size_t) l];
+            s.qsa_slot = base_qsa[(size_t) l];
+            s.save_anchor_after = (l == la.core_start - 1);
+            // Exit R IS m_prev (= m_0); Tail seeds R_mprev / R_m0 directly on entry.
+            out.push_back(s);
+        }
+        for (size_t idx = 0; idx < out.size(); ++idx) {
+            LoopStep& cur = out[idx];
+            const bool stage_exit = (idx + 1 == out.size());
+            cur.materialize_after = stage_exit || cur.save_anchor_after;
+            cur.pending_before = (idx > 0) && !out[idx - 1].materialize_after;
+        }
+        return out;
+    }
+
+    if (stage == LoopStage::Tail) {
+        // Extra passes p = 1..T-1 over [core_start, core_end), using full-model extra ordinals
+        // immediately after [0, n_layers) base ordinals so Tail touches one contiguous range:
+        // GDN [core_end - core_end/I, n_layers - n_layers/I + extra_g), QSA [core_end/I, n_layers/I + extra_q).
+        int64_t next_extra_gdn = n_layers - n_layers / I;
+        int64_t next_extra_qsa = n_layers / I;
+        out.reserve((size_t) la.extra_passes() * (size_t) la.core_len() + (size_t) (n_layers - la.core_end));
+        for (int p = 1; p < la.num_passes; ++p) {
+            for (int i = 0; i < la.core_len(); ++i) {
+                const int64_t l = la.core_start + i;
+                LoopStep s;
+                s.layer = l;
+                s.pass = p;
+                s.core_step = i;
+                if ((l % I) == (I - 1)) s.qsa_slot = next_extra_qsa++;
+                else s.gdn_slot = next_extra_gdn++;
+                s.run_workspace_entry = (i == 0);
+                s.run_cross_pass_mixer = true;
+                s.save_mprev_after = (i == la.core_len() - 1);
+                out.push_back(s);
+            }
+        }
+        for (int64_t l = la.core_end; l < n_layers; ++l) {
+            LoopStep s;
+            s.layer = l;
+            s.pass = 0;
+            s.gdn_slot = base_gdn[(size_t) l];
+            s.qsa_slot = base_qsa[(size_t) l];
+            out.push_back(s);
+        }
+        for (size_t idx = 0; idx < out.size(); ++idx) {
+            LoopStep& cur = out[idx];
+            const bool next_needs_r =
+                (idx + 1 < out.size()) &&
+                (out[idx + 1].run_workspace_entry || out[idx + 1].run_cross_pass_mixer || out[idx + 1].save_anchor_before);
+            cur.materialize_after = (cur.layer == n_layers - 1 && cur.pass == 0) || cur.save_mprev_after || next_needs_r;
+            cur.pending_before = (idx > 0) && !out[idx - 1].materialize_after;
         }
         return out;
     }
@@ -1177,6 +1244,15 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
         cur.pending_before = (idx > 0) && !out[idx - 1].materialize_after;
     }
     return out;
+}
+
+std::vector<LoopStep> build_loop_schedule_stage(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo,
+                                                int64_t layer_hi, LoopStage stage) {
+    return build_loop_schedule_stage_for(g_pub, n_layers, qsa_interval, layer_lo, layer_hi, stage);
+}
+
+std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+    return build_loop_schedule_stage_for(g_pub, n_layers, qsa_interval, layer_lo, layer_hi, LoopStage::Full);
 }
 
 bool loop_split_cyclic(const std::vector<int64_t>& stage_begin) {

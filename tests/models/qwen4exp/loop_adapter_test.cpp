@@ -1,9 +1,12 @@
 // Host-only checks for the qwen4exp recurrent loop adapter's default (unloaded) contract and error handling.
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -81,6 +84,93 @@ int main() {
         check(inv.cd_active(), "cd_active true for inverse schedule (cd_omega=0, answer_omega=0.2)");
         check(std::fabs(inv.effective_cd_omega(500, false) - 0.0f) < 1e-6f, "inverse schedule 0 during thinking");
         check(std::fabs(inv.effective_cd_omega(500, true) - 0.2f) < 1e-6f, "inverse schedule 0.2 after </think>");
+    }
+
+    // Host checks for 2-GPU looped prompt-split schedule parity (Pass0 + Tail == Full) and contiguous Tail ordinals.
+    {
+        auto verify_split = [&](int passes, int core_start, int core_end, int64_t n_layers, int64_t qsa_interval) {
+            LoopAdapter la;
+            la.is_loaded = true;
+            la.num_passes = passes;
+            la.core_start = core_start;
+            la.core_end = core_end;
+            la.n_layers = n_layers;
+
+            const auto full = build_loop_schedule_stage_for(la, n_layers, qsa_interval, 0, n_layers, LoopStage::Full);
+            const auto p0 = build_loop_schedule_stage_for(la, n_layers, qsa_interval, 0, core_end, LoopStage::Pass0);
+            const auto tail = build_loop_schedule_stage_for(la, n_layers, qsa_interval, core_start, n_layers, LoopStage::Tail);
+
+            check(p0.size() == (size_t) core_end, "Pass0 step count equals core_end");
+            check(p0.size() + tail.size() == full.size(), "Pass0 + Tail step count matches Full");
+
+            // Check Pass0 + Tail concatenation matches Full on every step (except L=core_end-1 pass 0 save_mprev_after,
+            // which Tail handles on entry by seeding R_mprev / R_m0 from the handed-off/in-place R).
+            int64_t p0_max_gdn = -1, p0_max_qsa = -1;
+            int64_t tail_min_gdn = INT64_MAX, tail_max_gdn = -1;
+            int64_t tail_min_qsa = INT64_MAX, tail_max_qsa = -1;
+            std::vector<bool> tail_gdn_seen, tail_qsa_seen;
+            const int64_t g0_tail = core_end - core_end / qsa_interval;
+            const int64_t q0_tail = core_end / qsa_interval;
+            int64_t core_gdn = 0, core_qsa = 0;
+            for (int64_t l = core_start; l < core_end; ++l) {
+                if ((l % qsa_interval) == (qsa_interval - 1)) ++core_qsa;
+                else ++core_gdn;
+            }
+            const int64_t g_end_tail = (n_layers - n_layers / qsa_interval) + core_gdn * (passes - 1);
+            const int64_t q_end_tail = (n_layers / qsa_interval) + core_qsa * (passes - 1);
+            tail_gdn_seen.assign((size_t) (g_end_tail - g0_tail), false);
+            tail_qsa_seen.assign((size_t) (q_end_tail - q0_tail), false);
+
+            for (size_t i = 0; i < full.size(); ++i) {
+                const bool in_p0 = i < p0.size();
+                const LoopStep& a = full[i];
+                const LoopStep& b = in_p0 ? p0[i] : tail[i - p0.size()];
+                check(a.layer == b.layer && a.pass == b.pass && a.core_step == b.core_step,
+                      "Pass0/Tail layer, pass, core_step match Full");
+                check(a.gdn_slot == b.gdn_slot && a.qsa_slot == b.qsa_slot,
+                      "Pass0/Tail global GDN/QSA slot ordinals match Full");
+                check(a.save_anchor_before == b.save_anchor_before && a.save_anchor_after == b.save_anchor_after,
+                      "Pass0/Tail anchor flags match Full");
+                check(a.run_workspace_entry == b.run_workspace_entry && a.run_cross_pass_mixer == b.run_cross_pass_mixer,
+                      "Pass0/Tail entry/mixer flags match Full");
+                check(a.materialize_after == b.materialize_after && a.pending_before == b.pending_before,
+                      "Pass0/Tail materialize_after and pending_before match Full");
+                if (in_p0 && i + 1 == p0.size()) {
+                    check(a.save_mprev_after && !b.save_mprev_after && b.materialize_after,
+                          "Pass0 exit materializes R for Tail entry seed");
+                } else {
+                    check(a.save_mprev_after == b.save_mprev_after, "Pass0/Tail save_mprev_after matches Full");
+                }
+                if (in_p0) {
+                    if (b.gdn_slot >= 0) p0_max_gdn = std::max(p0_max_gdn, b.gdn_slot);
+                    if (b.qsa_slot >= 0) p0_max_qsa = std::max(p0_max_qsa, b.qsa_slot);
+                } else {
+                    if (b.gdn_slot >= 0) {
+                        tail_min_gdn = std::min(tail_min_gdn, b.gdn_slot);
+                        tail_max_gdn = std::max(tail_max_gdn, b.gdn_slot);
+                        check(b.gdn_slot >= g0_tail && b.gdn_slot < g_end_tail, "Tail GDN slot in contiguous range");
+                        if (b.gdn_slot >= g0_tail && b.gdn_slot < g_end_tail)
+                            tail_gdn_seen[(size_t) (b.gdn_slot - g0_tail)] = true;
+                    }
+                    if (b.qsa_slot >= 0) {
+                        tail_min_qsa = std::min(tail_min_qsa, b.qsa_slot);
+                        tail_max_qsa = std::max(tail_max_qsa, b.qsa_slot);
+                        check(b.qsa_slot >= q0_tail && b.qsa_slot < q_end_tail, "Tail QSA slot in contiguous range");
+                        if (b.qsa_slot >= q0_tail && b.qsa_slot < q_end_tail)
+                            tail_qsa_seen[(size_t) (b.qsa_slot - q0_tail)] = true;
+                    }
+                }
+            }
+            check(p0_max_gdn < tail_min_gdn && p0_max_qsa < tail_min_qsa, "Pass0 and Tail state slots are strictly disjoint");
+            check(tail_min_gdn == g0_tail && tail_max_gdn == g_end_tail - 1, "Tail GDN slot range is exact");
+            check(tail_min_qsa == q0_tail && tail_max_qsa == q_end_tail - 1, "Tail QSA slot range is exact");
+            for (bool s : tail_gdn_seen) check(s, "every Tail GDN slot in contiguous range is visited");
+            for (bool s : tail_qsa_seen) check(s, "every Tail QSA slot in contiguous range is visited");
+        };
+
+        verify_split(2, 16, 32, 48, 4);   // Qwen3.8 standard T=2 (32 / 32 split)
+        verify_split(3, 16, 32, 48, 4);   // Qwen3.8 T=3 (32 / 48 split)
+        verify_split(2, 15, 31, 48, 4);   // non-QSA-aligned core boundaries
     }
 
     if (g_fail > 0) return 1;

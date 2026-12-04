@@ -325,7 +325,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 namespace {
 // the prompt session's layout over `base`; `s` gets the pointers
 uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_t k, uint8_t* base, SessionState& s,
-                               int64_t layer_lo, int64_t layer_hi) {
+                               int64_t layer_lo, int64_t layer_hi, bool loop_tail) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint64_t used = 0;
@@ -335,17 +335,32 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
         return r;
     };
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
-    const int64_t extra_q = basalt::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
-    const int64_t extra_g = basalt::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
+    int64_t extra_q = 0, extra_g = 0;
     s.max_cells = max_cells;
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
-    s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;   // the primary state, as session_init
-    s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
+    if (loop_tail && basalt::kernels::loop_adapter().loaded()) {
+        const auto& la = basalt::kernels::loop_adapter();
+        const int64_t coda_lo = la.core_end;
+        const int64_t coda_hi = g.n_layers;
+        const int64_t q_coda = coda_hi / I - coda_lo / I;
+        const int64_t g_coda = (coda_hi - coda_lo) - q_coda;
+        extra_q = basalt::kernels::loop_extra_qsa_slots(la.core_start, la.core_end, I);
+        extra_g = basalt::kernels::loop_extra_gdn_slots(la.core_start, la.core_end, I);
+        s.qsa_ord0 = coda_lo / I;
+        s.qsa_alloc = std::max<int64_t>(q_coda + extra_q, g.n_qsa_layers() > 0 ? 1 : 0);
+        s.gdn_ord0 = coda_lo - coda_lo / I;
+        s.gdn_alloc = std::max<int64_t>(g_coda + extra_g, 0);
+    } else {
+        const int64_t q_n_range = layer_hi / I - layer_lo / I;
+        extra_q = basalt::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
+        extra_g = basalt::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
+        s.qsa_ord0 = layer_lo / I;
+        s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;   // the primary state, as session_init
+        s.gdn_ord0 = layer_lo - layer_lo / I;
+        s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
+    }
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
     if (s.qsa_states == nullptr && g.n_qsa_layers() > 0) s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
@@ -362,17 +377,18 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
 }
 }  // namespace
 
-uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi,
+                              bool loop_tail) {
     SessionState s;
     const uint64_t n = prompt_session_layout(g, max_cells, 10, reinterpret_cast<uint8_t*>(uint64_t{1} << 20), s,
-                                             layer_lo, layer_hi);
+                                             layer_lo, layer_hi, loop_tail);
     delete[] s.qsa_states;
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
 void prompt_session_carve(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                          int64_t layer_lo, int64_t layer_hi) {
-    prompt_session_layout(g, max_cells, k, (uint8_t*) base, s, layer_lo, layer_hi);
+                          int64_t layer_lo, int64_t layer_hi, bool loop_tail) {
+    prompt_session_layout(g, max_cells, k, (uint8_t*) base, s, layer_lo, layer_hi, loop_tail);
 }
 
 void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream) {
@@ -386,10 +402,18 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
 }
 
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err) {
+                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
+                        bool loop_tail, const DeviceCopy2D& copy_2d) {
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I;   // the GDN ordinals of the range
-    const int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and the QSA ones
+    int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I;   // the GDN ordinals of the range
+    int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and the QSA ones
+    if (loop_tail && basalt::kernels::loop_adapter().loaded()) {
+        const auto& la = basalt::kernels::loop_adapter();
+        g0 = la.core_end - la.core_end / I;
+        g1 = (g.n_layers - g.n_layers / I) + basalt::kernels::loop_extra_gdn_slots(la.core_start, la.core_end, I);
+        q0 = la.core_end / I;
+        q1 = (g.n_layers / I) + basalt::kernels::loop_extra_qsa_slots(la.core_start, la.core_end, I);
+    }
     if (g0 < dst.gdn_ord0 || g1 > dst.gdn_ord0 + dst.gdn_alloc || g0 < src.gdn_ord0 || g1 > src.gdn_ord0 + src.gdn_alloc ||
         q0 < dst.qsa_ord0 || q1 > dst.qsa_ord0 + dst.qsa_alloc || q0 < src.qsa_ord0 || q1 > src.qsa_ord0 + src.qsa_alloc) {
         err = "a session state copy of layers one of the sessions does not hold";
@@ -402,8 +426,9 @@ bool session_copy_state(SessionState& dst, const SessionState& src, const ModelG
         return false;
     }
     for (int64_t q = q0; q < q1; ++q)
-        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err)) return false;
-    if (layer_lo <= 1 && 1 < layer_hi && !copy(dst.ple_hist, src.ple_hist, ple_hist_bytes())) {
+        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err, copy_2d))
+            return false;
+    if (!loop_tail && layer_lo <= 1 && 1 < layer_hi && !copy(dst.ple_hist, src.ple_hist, ple_hist_bytes())) {
         err = "a session state copy could not be queued";
         return false;
     }

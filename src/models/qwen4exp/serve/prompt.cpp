@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -53,12 +54,13 @@ int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fail
 // weights, the session (for the whole context here; for its prompt's cells and layers at each read), then the
 // prompt buffers.  The layout is made over live slots and writes nothing until a read lends them.
 bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
+    const bool loop_tail = basalt::kernels::loop_adapter().loaded();
     const basalt::core::ExpertCache& pc = st.tier->cache();
     uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
     auto down = [](uint8_t* p) { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
     w_at = down(base + pc.bytes() - st.image_bytes);
-    s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1));
-    basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
+    s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1, loop_tail));
+    basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1, loop_tail);
     b_at = down(s_at - basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk));
     // the loan leaves the tier a tenth of its slots, as the main card's
     return b_at >= base + pc.bytes() / 10;
@@ -329,6 +331,8 @@ int QfnEngine::init_prompt() {
              st.state_in.init(0, st.dev, 8u << 20, err) && st.state_back.init(st.dev, 0, 8u << 20, err);
         if (ok) {
             st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
+            st.sp.set_loop_stage(basalt::kernels::loop_adapter().loaded() ? basalt::kernels::LoopStage::Tail
+                                                                          : basalt::kernels::LoopStage::Full);
             st.sp.set_stage(st.lo, -1, nullptr);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
                             (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at));
@@ -347,10 +351,20 @@ int QfnEngine::init_prompt() {
         }
         if (ok) {
             st.sp.set_ring_remote(host_res.data(), &xcache, 0);
-            basalt::log::info("basalt serve", "prompt split: CUDA%d can take layers %lld-%lld of a long prompt (chunks up "
-                                 "to %lld tokens, links %.1f/%.1f GB/s); %zu MiB free on it (%zu before)", st.dev,
-                              (long long) st.lo, (long long) st.hi - 1, (long long) split_chunk_max,
-                              main_link_gbps, st.link_gbps, fb >> 20, fb0 >> 20);
+            if (basalt::kernels::loop_adapter().loaded()) {
+                const auto& la = basalt::kernels::loop_adapter();
+                const std::string ptxt = la.num_passes > 2 ? "1-" + std::to_string(la.num_passes - 1) : std::string("1");
+                basalt::log::info("basalt serve", "prompt split: CUDA%d can take pass %s layers %d-%d + coda %d-%lld of "
+                                  "a long prompt (chunks up to %lld tokens, links %.1f/%.1f GB/s); %zu MiB free on it (%zu before)",
+                                  st.dev, ptxt.c_str(), la.core_start, la.core_end - 1, la.core_end,
+                                  (long long) g.n_layers - 1, (long long) split_chunk_max,
+                                  main_link_gbps, st.link_gbps, fb >> 20, fb0 >> 20);
+            } else {
+                basalt::log::info("basalt serve", "prompt split: CUDA%d can take layers %lld-%lld of a long prompt (chunks up "
+                                     "to %lld tokens, links %.1f/%.1f GB/s); %zu MiB free on it (%zu before)", st.dev,
+                                  (long long) st.lo, (long long) st.hi - 1, (long long) split_chunk_max,
+                                  main_link_gbps, st.link_gbps, fb >> 20, fb0 >> 20);
+            }
         } else {
             basalt::log::warn("basalt serve", "prompt split: off (CUDA%d: %s)", st.dev,
                               err.empty() ? "too few tier slots" : err.c_str());
@@ -365,6 +379,9 @@ int QfnEngine::init_prompt() {
         basalt::log::warn("basalt serve", "prompt split: off (%s)", err.c_str());
         err.clear();
         split_ready = false;
+    }
+    if (!split_ready) {
+        for (const auto& stp : pstages) basalt::kernels::loop_adapter_free_device(stp->dev);
     }
     split_hist_tokens = 0;
     if (split_ready && pstages.size() >= 2)

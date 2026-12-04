@@ -89,8 +89,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.peer_device = o.peer_devices.front();
     }
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with --batch a read splits
-    // only while no slot decodes. Disabled with --loop-adapter so the recurrent core stays on one card.
-    bool split_want = o.serve && o.peer_device >= 1 && o.loop_adapter.empty();
+    // only while no slot decodes. With --loop-adapter, a 2-GPU peer setup splits by loop pass (pass 0 on CUDA0, passes
+    // 1..T-1 + coda on CUDA1).
+    bool split_want = o.serve && o.peer_device >= 1;
+    if (split_want && !o.loop_adapter.empty() && o.peer_devices.size() != 1) {
+        basalt::core::log_prompt_split_off("basalt generate", "loop adapter prompt split requires one peer GPU");
+        split_want = false;
+    }
     // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
     // the expert tier, so such a peer holds experts and no prompt layers
     for (const int d : o.peer_devices) {

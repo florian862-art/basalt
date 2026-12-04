@@ -65,7 +65,7 @@ bool Prefill::Run::finish() {
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
-    loop_plan = basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+    loop_plan = basalt::kernels::build_loop_schedule_stage(g.n_layers, g.qsa_interval, LB, LE, owner.loop_stage_);
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;

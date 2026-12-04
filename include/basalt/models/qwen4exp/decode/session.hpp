@@ -134,17 +134,22 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 /// recurrences, the QSA layers' K/V and indexers (qsa_prompt_state_carve), the PLE history and the PLE run's device
 /// buffers - at `max_cells`.  `prompt_session_carve` lays pointers out over `base` (DEVICE memory,
 /// `prompt_session_bytes` long) and writes nothing; it may be carved again (another size or place) between prompts.
+/// When `loop_tail` is true (and a loop adapter is loaded), carves only the contiguous Tail slots: base coda
+/// `[core_end, n_layers)` plus extra core pass slots `[core_start, core_end)` passes `1..T-1`.
 /// The PLE weights and table are the caller's to set.
-uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi);
+uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi,
+                              bool loop_tail = false);
 void prompt_session_carve(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                          int64_t layer_lo, int64_t layer_hi);
+                          int64_t layer_lo, int64_t layer_hi, bool loop_tail = false);
 /// Zeroes a carved prompt session, as `session_zero` a whole one, on `stream`.
 void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream);
 /// Copies the state of layers [layer_lo, layer_hi) from `src` into `dst` through `copy`: the GDN rows, the QSA layers'
-/// cells [cell0, cell1) with their indexers, and the PLE history when the range holds layer 1.  A streamed layer's
+/// cells [cell0, cell1) with their indexers, and the PLE history when the range holds layer 1.  When `loop_tail` is
+/// true, copies the contiguous Tail range (coda + extra core pass slots, skipping PLE history).  A streamed layer's
 /// cells are read from or written to its host copy; the caller resets the residency map of a streamed destination.
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err);
+                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
+                        bool loop_tail = false, const DeviceCopy2D& copy_2d = {});
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///

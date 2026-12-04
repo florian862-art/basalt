@@ -149,9 +149,12 @@ inline bool loop_adapter_load(const std::string& safetensors_path, int num_passe
     return loop_adapter_load(safetensors_path, num_passes, rc, n_layers, n_embd, hc, summary, err);
 }
 
-/// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
+/// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` / prompt-split stages).
 /// No-op if unloaded or already present on the current device.
 bool loop_adapter_replicate(std::string& err);
+
+/// Free GPU memory held by the loop adapter on a single peer device (no-op if not replicated there).
+void loop_adapter_free_device(int device);
 
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
@@ -159,6 +162,26 @@ void loop_adapter_free();
 /// Number of extra GDN / QSA state slots needed for `[layer_lo, layer_hi)` when loop adapter is loaded.
 int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
 int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
+
+/// Prompt-split execution phase for a 2-GPU looped prefill:
+///   * Full:  normal single-stage schedule for `[layer_lo, layer_hi)`
+///   * Pass0: Stage 0 (CUDA0) — prelude + core pass 0 `[0, core_end)`, saves `R_anchor` after `core_start - 1`
+///   * Tail:  Stage 1 (CUDA1 or kept last chunk on CUDA0) — extra passes `1..T-1` over `[core_start, core_end)`
+///            using full-model extra state ordinals, followed by coda `[core_end, n_layers)` pass 0
+enum class LoopStage : int {
+    Full = 0,
+    Pass0 = 1,
+    Tail = 2,
+};
+
+/// Build the ordered execution schedule for `[layer_lo, layer_hi)` and `stage`.
+/// When unloaded (or `stage == LoopStage::Full`), matches `build_loop_schedule`.
+std::vector<LoopStep> build_loop_schedule_stage(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo,
+                                                int64_t layer_hi, LoopStage stage);
+
+/// Pure helper (explicit `LoopAdapter` metadata) for host unit tests of `Pass0`/`Tail`/`Full` schedule parity.
+std::vector<LoopStep> build_loop_schedule_stage_for(const LoopAdapter& la, int64_t n_layers, int64_t qsa_interval,
+                                                    int64_t layer_lo, int64_t layer_hi, LoopStage stage);
 
 /// Build the ordered execution schedule for `[layer_lo, layer_hi)`.
 /// When unloaded, returns `[layer_lo, ..., layer_hi - 1]` with `pass = 0` and standard state ordinals.
