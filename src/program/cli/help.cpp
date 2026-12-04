@@ -169,6 +169,7 @@ void usage() {
                  "  --loop-cd-answer-omega F LoopCD omega override once </think> is generated (unset: follow schedule)\n"
                  "  --loop-lora-scale F      multiplier applied to the loop adapter's LoRA scale (default 1.0)\n"
                  "  --homes-max-chunk N      cap the prompt chunk reserved beside VRAM expert homes (default 0: model default; e.g. 2048 or 4096 frees VRAM for more homes)\n"
+                 "  --split-peer-fetch N     opt-in split-mode decode helper: open N (1..8, default 0: off) non-evicting scratch slots on the idle partner GPU to borrow its PCIe link for solo decode misses (auto-disabled in 2-stage split pipeline). Enable (e.g. 2 or 4) on quad/8-channel server RAM or narrow PCIe links (Gen3/Gen4 x4-x8); leave 0 on dual-channel desktop DDR5 with PCIe 5.0 x8+ where CPU + 1 GPU already saturate RAM\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\n"
                  "                       equal chunks of at most 16384 tokens (32768 for packs whose expert blobs\n"
                  "                       exceed 1.5 MiB, such as NVFP4), within\n"

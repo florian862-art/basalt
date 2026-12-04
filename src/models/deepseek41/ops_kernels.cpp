@@ -72,6 +72,21 @@ struct PeerArm {
     }
 };
 
+// Joins a scratch-only split-peer share on every way out (including early error returns) before JoinWord unwinds.
+struct PeerFinish {
+    core::PeerExperts* peer = nullptr;
+    ~PeerFinish() {
+        std::string e;
+        if (peer) (void) peer->finish(nullptr, e);
+    }
+    bool now(std::string& err) {
+        if (!peer) return true;
+        core::PeerExperts* p = peer;
+        peer = nullptr;
+        return p->finish(nullptr, err);
+    }
+};
+
 // A window's plan: the distinct experts of its rows, each with the rows it computes.
 struct WindowPlan {
     unsigned long long ptr[kLookupK];
@@ -743,7 +758,8 @@ public:
         // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
         // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
         // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-        r.copies = m_.context_bytes(card_) + kModuleRoom;
+        const uint64_t split_peer_b = m_.split_peer_reserve_bytes();
+        r.copies = m_.context_bytes(card_) + kModuleRoom + split_peer_b;
         // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
         // caches are small) the largest chunk the context allows (capped by --homes-max-chunk when set). kVisionRoom is
         // reserved only when vision is actually enabled for this server.
@@ -752,7 +768,7 @@ public:
         const int h_home = std::min(prefillp::kHomeChunk, h_max);
         const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, h_home),
                                               prefillp::workspace_bytes(d, (int) std::min<int64_t>(h_max, ctx_)));
-        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + kModuleRoom +
+        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + kModuleRoom + split_peer_b +
                   (card_ == 0 && m_.vision_enabled() && m_.pack().vision.bytes ? kVisionRoom : 0);
         r.beside_homes = prefillp::workspace_bytes(d, std::min(prefillp::kShortChunk, h_max)) + prefillp::kShortMargin;
         r.modules = kModuleRoom;
@@ -818,6 +834,7 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // the second card's share goes out while the head runs: its kernels wait on the card for the plan
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        core::PeerExperts* speer = peer ? nullptr : tier_->split_fetch_peer();   // split-mode scratch-only partner helper
         PeerArm armed;
         if (peer) {
             kernels::NativeExpertLayout limited = L;
@@ -850,8 +867,16 @@ public:
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
         const int n_fetched = tier_->fetch(tl, lk, use);
+        bool cpu = false, reading = false, on_peer = false;
+        for (int i = 0; i < nu; ++i) {
+            cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
+            reading = reading || lk.reading[i];
+            on_peer = on_peer || lk.peer[i];
+        }
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
         // experts it fetched over its own link are planned beside the ones it holds
+        core::JoinWord jw;
+        PeerFinish peer_join;
         if (peer) {
             int32_t kind[kLookupK] = {};
             for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
@@ -859,13 +884,6 @@ public:
         }
         // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
         // the experts still being read from the file follow it
-        bool cpu = false, reading = false, on_peer = false;
-        for (int i = 0; i < nu; ++i) {
-            cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
-            reading = reading || lk.reading[i];
-            on_peer = on_peer || lk.peer[i];
-        }
-        core::JoinWord jw;
         CpuJoin join;
         if (cpu) {
             tier_->start_cpu_window(tl, h_x_, lk, use, h_rows_);
@@ -906,8 +924,17 @@ public:
             tier_->await_fetch(st);
             gpu_share(plan, ex_plan2_, ng, entries);
         }
-        // the second card's fetched experts run once their copies land, long after these launches
+        // the second card's fetched experts run once their copies land, long after these launches (fetch_ DMA was already
+        // flushed inside tier_->fetch(), so CPU workers and main-card hits launch with zero partner-GPU setup delay)
         if (peer && !peer->run_fetched(err)) return false;
+        if (speer && on_peer) {
+            int32_t kind[kLookupK] = {};
+            for (int r = 0; r < T * K; ++r) kind[r] = lk.peer[uidx[r]] ? 3 : 0;
+            kernels::NativeExpertLayout limited = L;
+            limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+            if (!speer->run_fetched_direct(limited, h_x_, T, K, h_ids_, kind, err)) return false;
+            peer_join.peer = speer;
+        }
         // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
         // launch and the next layer's are off the path from the last rows to the sum
         WindowRowPtrs rp{};
@@ -930,6 +957,7 @@ public:
         }
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
+        if (!peer_join.now(err)) return false;
         jw.raise();
         tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
         tier_->pump(-1, 2 + T);
@@ -976,6 +1004,7 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // the second card's share goes out while the head runs: its kernels wait on the card for the plan
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        core::PeerExperts* speer = peer ? nullptr : tier_->split_fetch_peer();   // split-mode scratch-only partner helper
         PeerArm armed;
         if (peer) {
             kernels::NativeExpertLayout limited = L;
@@ -989,8 +1018,16 @@ public:
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(tl, lk);
+        bool cpu = false, reading = false, on_peer = false;
+        for (int k = 0; k < K; ++k) {
+            cpu = cpu || (!lk.dev[k] && !lk.peer[k] && !lk.reading[k] && !lk.dropped[k]);
+            reading = reading || lk.reading[k];
+            on_peer = on_peer || lk.peer[k];
+        }
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
         // experts it fetched over its own link are planned beside the ones it holds
+        core::JoinWord jw;
+        PeerFinish peer_join;
         if (peer) {
             int32_t kind[kLookupK] = {};
             for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
@@ -998,13 +1035,6 @@ public:
         }
         // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
         // the experts still being read from the file follow it
-        bool cpu = false, reading = false, on_peer = false;
-        for (int k = 0; k < K; ++k) {
-            cpu = cpu || (!lk.dev[k] && !lk.peer[k] && !lk.reading[k] && !lk.dropped[k]);
-            reading = reading || lk.reading[k];
-            on_peer = on_peer || lk.peer[k];
-        }
-        core::JoinWord jw;
         CpuJoin join;
         if (cpu) {
             tier_->start_cpu(tl, h_x_, lk, h_rows_);
@@ -1069,6 +1099,14 @@ public:
         }
         // the second card's fetched experts run once their copies land, long after these launches
         if (peer && !peer->run_fetched(err)) return false;
+        if (speer && on_peer) {
+            int32_t kind[kLookupK] = {};
+            for (int k = 0; k < K; ++k) kind[k] = lk.peer[k] ? 3 : 0;
+            kernels::NativeExpertLayout limited = L;
+            limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+            if (!speer->run_fetched_direct(limited, h_x_, 1, K, lk.experts, kind, err)) return false;
+            peer_join.peer = speer;
+        }
         // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
         // launch and the next layer's are off the path from the last rows to the sum
         RowPtrs rp{};
@@ -1091,6 +1129,7 @@ public:
         }
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
+        if (!peer_join.now(err)) return false;
         jw.raise();
         tier_->mark_gap(st);
         tier_->pump(-1, 3);

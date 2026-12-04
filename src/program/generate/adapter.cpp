@@ -467,6 +467,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.kv_pool = o.kv_pool;
         lreq.diag_rows = o.diag_rows;
         lreq.homes_max_chunk = o.homes_max_chunk;
+        lreq.split_peer_fetch = o.split_peer_fetch;
         lreq.loop_adapter = o.loop_adapter;
         lreq.loop_passes = o.loop_passes;
         lreq.loop_cd_omega = o.loop_cd_omega;
