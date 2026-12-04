@@ -1726,7 +1726,8 @@ class Service:
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
-                        looped = False                  # the wrap is for a repeated token, not the budget
+                        looped = False                  # the wrap is for a repeated token / stagnation, not the budget
+                        loop_reason = ""                # human-readable reason for the stagnation wrap log line
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
@@ -1834,7 +1835,7 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                think_stagnated = False
+                                think_stagnated = ""
                                 if parser.state == "reasoning" and (self.thinking_max_codeblocks or self.thinking_repeat_chars):
                                     if self.thinking_max_codeblocks and piece:
                                         scan = think_fence_carry + piece
@@ -1848,7 +1849,7 @@ class Service:
                                         rem_f = scan[pos_f:]
                                         think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
                                         if (think_fences // 2) >= self.thinking_max_codeblocks and (think_fences % 2) == 0:
-                                            think_stagnated = True
+                                            think_stagnated = f"completed {think_fences // 2} code blocks"
                                     if self.thinking_repeat_chars and piece:
                                         think_tail = (think_tail + piece)[-6000:]
                                         think_check_n += 1
@@ -1856,10 +1857,11 @@ class Service:
                                         if (think_check_n & 31) == 0 and len(think_tail) >= 3 * L:
                                             probe = think_tail[-L:]
                                             if probe.strip() and think_tail.count(probe) >= 3:
-                                                think_stagnated = True
+                                                think_stagnated = f"repeated a >={L}-char block"
                                 if (((self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
+                                    loop_reason = think_stagnated or f"repeated one token {run_n} times"
                                     break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
@@ -1999,7 +2001,7 @@ class Service:
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                print(f"[server] thinking {loop_reason or f'repeated one token {run_n} times'}, ending it", flush=True)
                             else:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:
