@@ -51,15 +51,16 @@ Basis: `jesdga95/basalt` `main @ 8d8bb789` (enthält bereits gemergte **#1190** 
 | 9 | **[#1333](https://github.com/jesdga95/basalt/pull/1333)** | `fix/qwen4exp-grouped-kv-prompt-split` | 2D-strided `StagedCopy::copy_2d()` + Pitch-Propagation für Elastic Grouped KV (`QsaKvGroup`, `page_mul > 1`) im `qwen4exp` Prompt-Split (26/26 2-GPU-Tests PASS) |
 | 10 | *Follow-up nach `#1140`* | `pr/core-reclaim-elastic-kv` | Rein `core/`: `reclaim_keep_free()` ohne Doppelzählung bei copies-only Tiers (`~1,25 GiB` VRAM zurück @ 137K–172K ERNIE) |
 | 11 | *ersetzt durch `#955`* | Cherry-Pick `3ddd68ec` | Bit-exakte AVX2 Multi-Token `Q4_K`/`Q5_K`/`Q6_K` CPU-Kernel *(beim Post-Qwen4-Rebase droppen — Community-PR `#955` ist seit 04.12. in Upstream `main`)* |
+| 12 | *Feature-Branch (PR optional)* | `feat/basalt-all-in-one` / `feat/loop-adapters` | DeepSeek-V4.1 DSpark **lossless `drawn_drafts`** (Leviathan/Chen Rejection Sampling): CUDA-Graph-fähiger 2-Stage-Split-Sampler (`dspark_sample_row`, `+0,19 ms/Block`), Solo + Multi-Slot-Batch & 2-GPU-Split, `top_k <= 64` Narrow-Path-Guard, `ds41_dspark_parity` PASS (`16k`-Draw verlustfrei, `5/5` @ `V=129280`); `+6–14 pp` Draft-Akzeptanz / `+3–9,4 %` `tok/s` bei `T >= 0.7` *(aktiv bei unseeded Requests mit `top-k <= 64`)* |
 
 ### 4 geprüfte Community-PRs (neu seit `v2`)
 
 | # | Upstream-PR | Inhalt & Nutzen |
 |---:|---|---|
-| 12 | **[#1218](https://github.com/jesdga95/basalt/pull/1218)** | `ExpertPool` Core-Mask-Pinning (hält Host-P-Core `CPU 0` frei) + Opt-in `--pool-affinity e-cores` |
-| 13 | **[#970](https://github.com/jesdga95/basalt/pull/970)** | CUDA Router Prompt-Token Register-Caching (`xreg`-Pfad, bit-exakt, `ds41_router_parity` OK) |
-| 14 | **[#1116](https://github.com/jesdga95/basalt/pull/1116)** | Vision AVX2 GEMM ohne Register-Spills + Cache-Blocking (`vision_gemm_cpu_test` PASS) |
-| 15 | **[#1238](https://github.com/jesdga95/basalt/pull/1238)** | Pinned-RAM-Budget ohne CMA-Fehlzählung + Schutz vor Huge-Page-Compaction-Stalls |
+| 13 | **[#1218](https://github.com/jesdga95/basalt/pull/1218)** | `ExpertPool` Core-Mask-Pinning (hält Host-P-Core `CPU 0` frei) + Opt-in `--pool-affinity e-cores` |
+| 14 | **[#970](https://github.com/jesdga95/basalt/pull/970)** | CUDA Router Prompt-Token Register-Caching (`xreg`-Pfad, bit-exakt, `ds41_router_parity` OK) |
+| 15 | **[#1116](https://github.com/jesdga95/basalt/pull/1116)** | Vision AVX2 GEMM ohne Register-Spills + Cache-Blocking (`vision_gemm_cpu_test` PASS) |
+| 16 | **[#1238](https://github.com/jesdga95/basalt/pull/1238)** | Pinned-RAM-Budget ohne CMA-Fehlzählung + Schutz vor Huge-Page-Compaction-Stalls |
 
 ---
 
