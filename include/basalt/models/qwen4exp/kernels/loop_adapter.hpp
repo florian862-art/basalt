@@ -9,6 +9,7 @@
 //   * Distinct GDN and QSA recurrent/KV state slots per pass p = 1..T-1 while sharing 100% of base weights & RAM experts.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -56,15 +57,31 @@ struct LoopStep {
     bool pending_before = false;       ///< true if previous step left a deferred FFN write
 };
 
+struct LoopCdRuntimeCfg {
+    float cd_omega = 0.0f;
+    int cd_decay_start = 0;
+    int cd_decay_end = 0;
+    float cd_min_omega = 0.0f;
+    float cd_answer_omega = NAN;   ///< NaN = follow schedule; finite = override once </think> is generated
+    float lora_scale_mult = 1.0f;  ///< multiplier folded onto adapter's lora_alpha/rank at upload
+    int32_t think_end_id = -1;     ///< token id of "</think>" (-1 = unavailable)
+};
+
 struct LoopAdapter {
     bool is_loaded = false;
     int num_passes = 1;            ///< T (1 = off, 2+ = looped)
     int core_start = 16;           ///< inclusive
     int core_end = 32;             ///< exclusive
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
-    int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
+    int t_max = 0;                 ///< checkpoint trained T_max (0 = use safetensors table size)
     float lora_alpha = 32.0f;
+    float lora_scale_mult = 1.0f;
     float cd_omega = 0.0f;
+    int cd_decay_start = 0;
+    int cd_decay_end = 0;
+    float cd_min_omega = 0.0f;
+    float cd_answer_omega = NAN;
+    int32_t think_end_id = -1;
     int64_t n_layers = 48;
     int64_t n_embd = 2560;
     int64_t hc = 4;
@@ -78,6 +95,25 @@ struct LoopAdapter {
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+
+    /// True if any phase (thinking, decayed, or answer) can request a non-zero LoopCD omega.
+    bool cd_active() const {
+        if (!loaded()) return false;
+        if (cd_omega != 0.0f) return true;
+        if (cd_decay_end > cd_decay_start && cd_min_omega != 0.0f) return true;
+        if (std::isfinite(cd_answer_omega) && cd_answer_omega != 0.0f) return true;
+        return false;
+    }
+
+    /// Effective LoopCD omega at `gen_tokens` generated tokens (0 during prefill) and `after_think_end`.
+    float effective_cd_omega(int64_t gen_tokens, bool after_think_end) const {
+        if (after_think_end && std::isfinite(cd_answer_omega)) return cd_answer_omega;
+        if (cd_decay_end <= cd_decay_start || cd_decay_end <= 0) return cd_omega;
+        if (gen_tokens <= cd_decay_start) return cd_omega;
+        if (gen_tokens >= cd_decay_end) return cd_min_omega;
+        const float t = (float) (gen_tokens - cd_decay_start) / (float) (cd_decay_end - cd_decay_start);
+        return cd_omega + t * (cd_min_omega - cd_omega);
+    }
 
     /// Lookup pre-folded LoRA for `(pass, physical_layer, target)`. Returns null if absent.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;
@@ -104,8 +140,14 @@ const LoopAdapter& loop_adapter();
 
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
-bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+bool loop_adapter_load(const std::string& safetensors_path, int num_passes, const LoopCdRuntimeCfg& runtime_cfg,
+                       int64_t n_layers, int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+inline bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
+                              int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
+    LoopCdRuntimeCfg rc;
+    rc.cd_omega = cd_omega;
+    return loop_adapter_load(safetensors_path, num_passes, rc, n_layers, n_embd, hc, summary, err);
+}
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
@@ -181,5 +223,9 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
+
+/// Per-row ratio-preserving LoopCD-Hidden reading device/mapped `omega_vec[0..n_tok-1]` (CUDA-Graph safe).
+void loop_cd_hidden_vec(const float* m_cur, const float* m_ref, float* R_out, const float* omega_vec, int n_tok,
+                        void* stream);
 
 }  // namespace basalt::kernels

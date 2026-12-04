@@ -154,8 +154,16 @@ int weights(Context& context) {
     }
     if (!o.loop_adapter.empty()) {
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        basalt::kernels::LoopCdRuntimeCfg lcfg;
+        lcfg.cd_omega = o.loop_cd_omega;
+        lcfg.cd_decay_start = o.loop_cd_decay_start;
+        lcfg.cd_decay_end = o.loop_cd_decay_end;
+        lcfg.cd_min_omega = o.loop_cd_min_omega;
+        lcfg.cd_answer_omega = o.loop_cd_answer_omega;
+        lcfg.lora_scale_mult = o.loop_lora_scale;
+        lcfg.think_end_id = o.loop_think_end_id;
         std::string loop_sum, loop_err;
-        if (!basalt::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+        if (!basalt::kernels::loop_adapter_load(o.loop_adapter, passes, lcfg, g.n_layers, g.n_embd, g.hc,
                                                 loop_sum, loop_err)) {
             basalt::log::error("basalt generate", "loop adapter: %s", loop_err.c_str());
             return 2;

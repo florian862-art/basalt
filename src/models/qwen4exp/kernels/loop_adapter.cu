@@ -597,6 +597,59 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     }
 }
 
+// Per-row ratio-preserving LoopCD-Hidden reading device/mapped omega_vec[t] (CUDA-Graph safe).
+// Launch: grid(hc, n_tok), block(256)
+__global__ void loop_cd_hidden_vec_kernel(const float* __restrict__ m_cur, const float* __restrict__ m_ref,
+                                          float* __restrict__ R_out, const float* __restrict__ omega_vec,
+                                          int n_embd, int hc) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float omega = omega_vec[t];
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float* cr = m_cur + base;
+    float* yr = R_out + base;
+    if (omega == 0.0f) {
+        if (R_out != m_cur) {
+            for (int i = tid; i < n_embd; i += blockDim.x) yr[i] = cr[i];
+        }
+        return;
+    }
+    const float* rr = m_ref + base;
+
+    float sc = 0.0f, sb = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        sc += cv * cv;
+        sb += bv * bv;
+    }
+    __shared__ float s1[8], s2[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sc = warp_sum_f(sc);
+    sb = warp_sum_f(sb);
+    if (lane == 0) { s1[warp] = sc; s2[warp] = sb; }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = (tid < (int) (blockDim.x >> 5)) ? s1[tid] : 0.0f;
+        float t2 = (tid < (int) (blockDim.x >> 5)) ? s2[tid] : 0.0f;
+        t1 = warp_sum_f(t1);
+        t2 = warp_sum_f(t2);
+        if (tid == 0) {
+            const float rms_c = sqrtf(t1 / (float) n_embd + 1e-6f);
+            const float rms_b = sqrtf(t2 / (float) n_embd + 1e-6f);
+            s1[0] = rms_c / rms_b;
+        }
+    }
+    __syncthreads();
+    const float scale = s1[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        yr[i] = bv * scale;
+    }
+}
+
 const char* target_suffix(LoopTarget t) {
     switch (t) {
         case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
@@ -617,8 +670,8 @@ const char* target_suffix(LoopTarget t) {
 }
 
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
-                        const std::string& pfx, float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot,
-                        LoopLoraPair& dst, std::string& err) {
+                        const std::string& pfx, float lora_alpha, float lora_scale_mult, int p_idx, int rem_idx,
+                        bool per_pass, int max_slot, LoopLoraPair& dst, std::string& err) {
     auto ita = tensors.find(pfx + ".lora_a");
     auto itb = tensors.find(pfx + ".lora_b");
     if (ita == tensors.end() || itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
@@ -635,7 +688,7 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
         err = "loop_adapter: unsupported LoRA rank " + std::to_string(rank) + " for " + pfx;
         return false;
     }
-    const float scale = (lora_alpha > 0.0f) ? (lora_alpha / (float) rank) : 1.0f;
+    const float scale = ((lora_alpha > 0.0f) ? (lora_alpha / (float) rank) : 1.0f) * lora_scale_mult;
     std::vector<float> gate((size_t) rank, 1.0f);
     if (per_pass && p_idx >= 0 && rem_idx >= 0) {
         auto itp = tensors.find(pfx + ".pass_delta");
@@ -811,8 +864,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
                 LoopLoraPair& dst =
                     st.core_loras[((size_t) p_idx * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t];
-                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, p_idx,
-                                        rem_idx, per_pass_cond, max_slot, dst, err)) {
+                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha,
+                                        cfg.lora_scale_mult, p_idx, rem_idx, per_pass_cond, max_slot, dst, err)) {
                     st.reset();
                     return false;
                 }
@@ -832,8 +885,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const std::string cpfx = "coda." + std::to_string(j) + ".";
         for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
-            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, -1, -1, false,
-                                    max_slot, dst, err)) {
+            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha,
+                                    cfg.lora_scale_mult, -1, -1, false, max_slot, dst, err)) {
                 st.reset();
                 return false;
             }
@@ -895,8 +948,8 @@ void loop_adapter_free() {
     g_pub = LoopAdapter{};
 }
 
-bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
+bool loop_adapter_load(const std::string& safetensors_path, int num_passes, const LoopCdRuntimeCfg& runtime_cfg,
+                       int64_t n_layers, int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
     loop_adapter_free();
     if (num_passes < 2) {
         err = "loop_adapter: --loop-passes must be >= 2 (got " + std::to_string(num_passes) + ")";
@@ -909,7 +962,13 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 
     LoopAdapter cfg;
     cfg.num_passes = num_passes;
-    cfg.cd_omega = cd_omega;
+    cfg.cd_omega = runtime_cfg.cd_omega;
+    cfg.cd_decay_start = runtime_cfg.cd_decay_start;
+    cfg.cd_decay_end = runtime_cfg.cd_decay_end;
+    cfg.cd_min_omega = runtime_cfg.cd_min_omega;
+    cfg.cd_answer_omega = runtime_cfg.cd_answer_omega;
+    cfg.lora_scale_mult = runtime_cfg.lora_scale_mult;
+    cfg.think_end_id = runtime_cfg.think_end_id;
     cfg.n_layers = n_layers;
     cfg.n_embd = n_embd;
     cfg.hc = hc;
@@ -917,7 +976,8 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.ckpt_path = safetensors_path;
     bool per_pass_cond = true;
 
-    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
+    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max/T_max, mode.
+    // Supports both flat top-level fields and checkpoints nesting metadata under "loop_config".
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
@@ -927,26 +987,36 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
             if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
-                auto get_int = [&](const char* k, int& dst) {
+                const JsonVal* jcfg = nullptr;
+                if (auto it = jroot.obj.find("loop_config"); it != jroot.obj.end() && it->second.type == JsonVal::kObj)
+                    jcfg = &it->second;
+                auto find_key = [&](const char* k) -> const JsonVal* {
+                    if (jcfg) {
+                        auto it = jcfg->obj.find(k);
+                        if (it != jcfg->obj.end() && it->second.type != JsonVal::kNull) return &it->second;
+                    }
                     auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
+                    if (it != jroot.obj.end() && it->second.type != JsonVal::kNull) return &it->second;
+                    return nullptr;
+                };
+                auto get_int = [&](const char* k, int& dst) {
+                    if (const JsonVal* v = find_key(k); v && v->type == JsonVal::kNum) dst = (int) v->num;
                 };
                 auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
+                    if (const JsonVal* v = find_key(k); v && v->type == JsonVal::kNum) dst = (float) v->num;
                 };
                 auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
+                    if (const JsonVal* v = find_key(k); v && v->type == JsonVal::kBool) dst = v->b;
                 };
                 auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
+                    if (const JsonVal* v = find_key(k); v && v->type == JsonVal::kStr) dst = v->str;
                 };
                 get_int("core_start", cfg.core_start);
                 get_int("core_end", cfg.core_end);
                 get_int("coda_lora_layers", cfg.coda_lora_layers);
                 get_int("t_max", cfg.t_max);
+                get_int("T_max", cfg.t_max);
+                get_int("max_trained_passes", cfg.t_max);
                 get_flt("lora_alpha", cfg.lora_alpha);
                 get_bool("per_pass_conditioning", per_pass_cond);
                 get_str("mode", cfg.mode);
@@ -974,10 +1044,18 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
 
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
-                  cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                  cfg.cd_omega);
+    char buf[384];
+    int pos = std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d lora_scale=%.2f cd_omega=%.3f",
+                            cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
+                            cfg.mode.c_str(), cfg.t_max, cfg.lora_scale_mult, cfg.cd_omega);
+    if (cfg.cd_decay_end > cfg.cd_decay_start && pos > 0 && (size_t) pos < sizeof buf) {
+        pos += std::snprintf(buf + pos, sizeof buf - (size_t) pos, " decay=%d..%d->%.3f",
+                             cfg.cd_decay_start, cfg.cd_decay_end, cfg.cd_min_omega);
+    }
+    if (std::isfinite(cfg.cd_answer_omega) && pos > 0 && (size_t) pos < sizeof buf) {
+        std::snprintf(buf + pos, sizeof buf - (size_t) pos, " ans_omega=%.3f(te=%d)",
+                      cfg.cd_answer_omega, cfg.think_end_id);
+    }
     summary = buf;
     return true;
 }
@@ -1375,6 +1453,14 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
     if (!la.loaded() || omega == 0.0f || n_tok <= 0) return;
     loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc);
+}
+
+void loop_cd_hidden_vec(const float* m_cur, const float* m_ref, float* R_out, const float* omega_vec, int n_tok,
+                        void* stream) {
+    const LoopAdapter& la = g_pub;
+    if (!la.cd_active() || !omega_vec || n_tok <= 0) return;
+    loop_cd_hidden_vec_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        m_cur, m_ref, R_out, omega_vec, (int) la.n_embd, (int) la.hc);
 }
 
 }  // namespace basalt::kernels

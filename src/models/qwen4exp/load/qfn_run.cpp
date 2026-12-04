@@ -65,6 +65,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error(o.model + ": " + merr);
         }
         basalt::core::hc8_set_table(std::move(table));
+        if (!o.loop_adapter.empty()) {
+            std::vector<uint8_t> vtext;
+            basalt::core::Json vocab;
+            std::string verr;
+            if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vtext, verr) &&
+                basalt::core::parse_json((const char*) vtext.data(), vtext.size(), vocab, verr)) {
+                if (const basalt::core::Json* tv = vocab.get("</think>")) o.loop_think_end_id = (int32_t) tv->u64();
+            }
+        }
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
@@ -99,10 +108,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (!o.loop_adapter.empty()) {
         if (split_mode) {
             basalt::log::error("basalt generate", "--loop-adapter does not support gpu-mode split yet (use 1 GPU or gpu-mode peer)");
-            return 2;
-        }
-        if (o.batch > 0) {
-            basalt::log::error("basalt generate", "--loop-adapter does not support --batch > 0 yet");
             return 2;
         }
     }
