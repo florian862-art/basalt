@@ -261,6 +261,13 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
+    if (loop_active() && card == head_card() && loop_adapter_->passes() >= 2) {
+        const int cs = loop_adapter_->core_start(), ce = loop_adapter_->core_end();
+        const float w_core = (float) loop_adapter_->passes();
+        s.layer_weights.assign((size_t) n, 1.0f);
+        for (int il = std::max(lo, cs); il < std::min(lo + n, ce); ++il)
+            s.layer_weights[(size_t) (il - lo)] = w_core;
+    }
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;

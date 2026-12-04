@@ -592,6 +592,37 @@ void test_large_t() {
         const std::vector<double> ref = ref_lora(x, in_dim, A, B, rank, out_dim, T);
         check(max_abs_diff(dy.to(), ref, T, out_dim) < 1e-3, "large-T lora_add parity");
     }
+    {   // tiled lora_add parity across non-multiple boundaries (T=137, in_dim=67, rank=20, out_dim=73, strided x_ld/y_ld)
+        const int T = 137, in_dim = 67, x_ld = 72, rank = 20, out_dim = 73, y_ld = 80;
+        Rng rng;
+        std::vector<float> x((size_t) T * x_ld), A((size_t) in_dim * rank), B((size_t) rank * out_dim);
+        std::vector<float> y0((size_t) T * y_ld);
+        for (float& v : x) v = rng.next();
+        for (float& v : A) v = rng.next() * 0.25f;
+        for (float& v : B) v = rng.next() * 0.25f;
+        for (float& v : y0) v = rng.next();
+        Dev<float> dx(x.size()), dA(A.size()), dB(B.size()), dy(y0.size());
+        if (!dx.p) { check(false, "cudaMalloc in tiled lora parity"); return; }
+        dx.from(x); dA.from(A); dB.from(B); dy.from(y0);
+        const bool launched = ds41_lora_add(dx.p, x_ld, dy.p, y_ld, dA.p, dB.p, in_dim, out_dim, rank, T, nullptr, nullptr);
+        cudaDeviceSynchronize();
+        check(launched, "tiled lora_add launch ok (T=137, non-multiple dims)");
+        const std::vector<float> got = dy.to();
+        double max_d = 0.0;
+        for (int t = 0; t < T; ++t) {
+            std::vector<double> mid((size_t) rank, 0.0);
+            for (int r = 0; r < rank; ++r)
+                for (int k = 0; k < in_dim; ++k) mid[(size_t) r] += (double) x[(size_t) t * x_ld + k] * (double) A[(size_t) k * rank + r];
+            for (int o = 0; o < out_dim; ++o) {
+                double acc = (double) y0[(size_t) t * y_ld + o];
+                for (int r = 0; r < rank; ++r) acc += mid[(size_t) r] * (double) B[(size_t) r * out_dim + o];
+                max_d = std::max(max_d, std::fabs((double) got[(size_t) t * y_ld + o] - acc));
+            }
+            for (int o = out_dim; o < y_ld; ++o)
+                max_d = std::max(max_d, std::fabs((double) got[(size_t) t * y_ld + o] - (double) y0[(size_t) t * y_ld + o]));
+        }
+        check(max_d < 1e-4, "tiled lora_add parity (non-multiple T/in/rank/out + stride)");
+    }
 }
 
 void test_entry() {

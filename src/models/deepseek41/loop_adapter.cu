@@ -181,6 +181,78 @@ __global__ void lora_proj_b_kernel(const float* __restrict__ mid, const float* _
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
 }
 
+// Tiled prefill LoRA kernels (T >= 32): share A and B_eff loads across 32 tokens per block to avoid 32x redundant reads.
+__global__ void lora_proj_a_tiled_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ A,
+                                         float* __restrict__ mid, int T, int in_dim, int rank) {
+    constexpr int kTileK = 16;
+    __shared__ float sx[32][kTileK + 1];
+    __shared__ float sa[kTileK][17];
+    const int tx = threadIdx.x, ty = threadIdx.y;   // 16x16 threads
+    const int t0 = blockIdx.x * 32 + ty;
+    const int t1 = t0 + 16;
+    const int r = blockIdx.y * 16 + tx;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int k0 = 0; k0 < in_dim; k0 += kTileK) {
+        const int kx = k0 + tx;
+        const int ky = k0 + ty;
+        sx[ty][tx] = (t0 < T && kx < in_dim) ? x[(size_t) t0 * (size_t) x_ld + (size_t) kx] : 0.0f;
+        sx[ty + 16][tx] = (t1 < T && kx < in_dim) ? x[(size_t) t1 * (size_t) x_ld + (size_t) kx] : 0.0f;
+        sa[ty][tx] = (ky < in_dim && r < rank) ? A[(size_t) ky * (size_t) rank + (size_t) r] : 0.0f;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kTileK; ++k) {
+            const float av = sa[k][tx];
+            acc0 += sx[ty][k] * av;
+            acc1 += sx[ty + 16][k] * av;
+        }
+        __syncthreads();
+    }
+    if (r < rank) {
+        if (t0 < T) mid[(size_t) t0 * (size_t) rank + (size_t) r] = acc0;
+        if (t1 < T) mid[(size_t) t1 * (size_t) rank + (size_t) r] = acc1;
+    }
+}
+
+__global__ void lora_proj_b_tiled_kernel(const float* __restrict__ mid, const float* __restrict__ B_eff,
+                                         float* __restrict__ y, int y_ld, int T, int out_dim, int rank) {
+    constexpr int kTileR = 16;
+    __shared__ float sm[32][kTileR + 1];
+    __shared__ float sb[kTileR][33];
+    const int tx = threadIdx.x, ty = threadIdx.y;   // 16x16 threads -> 32x32 output tile
+    const int t0 = blockIdx.x * 32 + ty;
+    const int t1 = t0 + 16;
+    const int o0 = blockIdx.y * 32 + tx;
+    const int o1 = o0 + 16;
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    for (int r0 = 0; r0 < rank; r0 += kTileR) {
+        const int rx = r0 + tx;
+        const int ry = r0 + ty;
+        sm[ty][tx] = (t0 < T && rx < rank) ? mid[(size_t) t0 * (size_t) rank + (size_t) rx] : 0.0f;
+        sm[ty + 16][tx] = (t1 < T && rx < rank) ? mid[(size_t) t1 * (size_t) rank + (size_t) rx] : 0.0f;
+        sb[ty][tx] = (ry < rank && o0 < out_dim) ? B_eff[(size_t) ry * (size_t) out_dim + (size_t) o0] : 0.0f;
+        sb[ty][tx + 16] = (ry < rank && o1 < out_dim) ? B_eff[(size_t) ry * (size_t) out_dim + (size_t) o1] : 0.0f;
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < kTileR; ++r) {
+            const float m0 = sm[ty][r], m1 = sm[ty + 16][r];
+            const float b0 = sb[r][tx], b1 = sb[r][tx + 16];
+            a00 += m0 * b0;
+            a01 += m0 * b1;
+            a10 += m1 * b0;
+            a11 += m1 * b1;
+        }
+        __syncthreads();
+    }
+    if (t0 < T) {
+        if (o0 < out_dim) y[(size_t) t0 * (size_t) y_ld + (size_t) o0] += a00;
+        if (o1 < out_dim) y[(size_t) t0 * (size_t) y_ld + (size_t) o1] += a01;
+    }
+    if (t1 < T) {
+        if (o0 < out_dim) y[(size_t) t1 * (size_t) y_ld + (size_t) o0] += a10;
+        if (o1 < out_dim) y[(size_t) t1 * (size_t) y_ld + (size_t) o1] += a11;
+    }
+}
+
 // ---- grouped wo_a ----------------------------------------------------------------------------------------------
 
 // mid[t, g, r] = sum_i attn[t, g, i] * A[g, i, r].  grid(T, G * rank), block(kBlock).  A [G, group_in, rank].
@@ -457,10 +529,18 @@ bool ds41_lora_add(const float* x, int x_ld, float* y, int y_ld, const float* a,
     std::vector<void*> tmp;
     float* mid = scratch_or_null((size_t) T * rank, scratch, tmp, st);
     if (mid == nullptr) return false;
-    const dim3 pa(T, rank);
-    lora_proj_a_kernel<<<pa, kBlock, 0, st>>>(x, x_ld, a, mid, in_dim, rank);
-    const dim3 pb(T, (out_dim + kBlock - 1) / kBlock);
-    lora_proj_b_kernel<<<pb, kBlock, 0, st>>>(mid, b_eff, y, y_ld, out_dim, rank);
+    if (T >= 32) {
+        const dim3 blk(16, 16);
+        const dim3 pa((unsigned) ((T + 31) / 32), (unsigned) ((rank + 15) / 16));
+        lora_proj_a_tiled_kernel<<<pa, blk, 0, st>>>(x, x_ld, a, mid, T, in_dim, rank);
+        const dim3 pb((unsigned) ((T + 31) / 32), (unsigned) ((out_dim + 31) / 32));
+        lora_proj_b_tiled_kernel<<<pb, blk, 0, st>>>(mid, b_eff, y, y_ld, T, out_dim, rank);
+    } else {
+        const dim3 pa(T, rank);
+        lora_proj_a_kernel<<<pa, kBlock, 0, st>>>(x, x_ld, a, mid, in_dim, rank);
+        const dim3 pb(T, (out_dim + kBlock - 1) / kBlock);
+        lora_proj_b_kernel<<<pb, kBlock, 0, st>>>(mid, b_eff, y, y_ld, out_dim, rank);
+    }
     for (void* p : tmp) cudaFreeAsync(p, st);
     return !launch_failed();
 }
