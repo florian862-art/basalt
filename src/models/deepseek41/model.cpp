@@ -317,7 +317,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.attn_token_bytes = attn_batch_token_bytes();
     if (loop_active()) {
         const uint64_t n = (uint64_t) g.n_embd;
-        const bool need_prev = loop_adapter_->passes() >= 2 && loop_adapter_->cd_omega() != 0.0f;
+        const bool need_prev = loop_adapter_->cd_active();
         // anchor [4, n], optional LoopCD prev [4, n], anchor pre_lag [hc_coef]; entry_apply runs in 1024-token sub-chunks
         const uint64_t entry_f = 3ull * 4ull * n + 4ull + 4ull * (uint64_t) std::max(loop_adapter_->entry_rank(), 1);
         d.loop_extra_fixed_bytes = 4ull * 1024ull * entry_f;
@@ -705,7 +705,15 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         core::OnDevice here(card_device(head_card()));
         loop_adapter_ = std::make_unique<DsLoopAdapter>();
         std::string summary;
-        if (!loop_adapter_->upload(*loop_host, loop_run_passes, req.loop_cd_omega, g.n_layers, summary, err))
+        DsLoopRuntimeCfg lcfg;
+        lcfg.cd_omega = req.loop_cd_omega;
+        lcfg.cd_decay_start = req.loop_cd_decay_start;
+        lcfg.cd_decay_end = req.loop_cd_decay_end;
+        lcfg.cd_min_omega = req.loop_cd_min_omega;
+        lcfg.cd_answer_omega = req.loop_cd_answer_omega;
+        lcfg.lora_scale_mult = req.loop_lora_scale;
+        lcfg.think_end_id = req.loop_think_end_id;
+        if (!loop_adapter_->upload(*loop_host, loop_run_passes, lcfg, g.n_layers, summary, err))
             return {model::Status::Error, "deepseek41: " + err};
         basalt::log::info("basalt deepseek41", "loop adapter loaded on CUDA%d: %s", card_device(head_card()), summary.c_str());
         loop_host.reset();

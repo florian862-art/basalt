@@ -13,6 +13,7 @@
 // free of CUDA so a CPU test can drive it; the CUDA kernels and the device upload live in `loop_adapter.cu`.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -122,6 +123,17 @@ struct DsLayerLoRA {
     bool any() const { return any_attention() || any_shared(); }
 };
 
+/// Runtime LoopCD schedule and LoRA scaling configuration.
+struct DsLoopRuntimeCfg {
+    float cd_omega = 0.0f;
+    int cd_decay_start = 0;
+    int cd_decay_end = 0;
+    float cd_min_omega = 0.0f;
+    float cd_answer_omega = NAN;   ///< NaN = follow schedule; finite = override once </think> is generated
+    float lora_scale_mult = 1.0f;  ///< multiplier folded onto adapter's lora_scale at upload
+    int32_t think_end_id = -1;     ///< token id of "</think>" (-1 = unavailable)
+};
+
 /// A device-resident loop adapter bundle.  DsModel owns one; null when the run has none.
 class DsLoopAdapter {
 public:
@@ -134,9 +146,15 @@ public:
     /// LoRA `b`.  False with `err` when the bundle is invalid or the device is short.
     bool load(const std::string& dir, int expected_n_layers, std::string& summary, std::string& err);
 
-    /// Uploads a pre-parsed host bundle onto the current CUDA device with runtime `run_passes` and `cd_omega`.
-    bool upload(const DsLoopBundleHost& h, int run_passes, float cd_omega, int expected_n_layers,
+    /// Uploads a pre-parsed host bundle onto the current CUDA device with runtime `run_passes` and `cfg`.
+    bool upload(const DsLoopBundleHost& h, int run_passes, const DsLoopRuntimeCfg& cfg, int expected_n_layers,
                 std::string& summary, std::string& err);
+    bool upload(const DsLoopBundleHost& h, int run_passes, float cd_omega, int expected_n_layers,
+                std::string& summary, std::string& err) {
+        DsLoopRuntimeCfg cfg;
+        cfg.cd_omega = cd_omega;
+        return upload(h, run_passes, cfg, expected_n_layers, summary, err);
+    }
 
     /// Frees the device allocations.
     void free();
@@ -144,6 +162,23 @@ public:
     bool is_loaded() const { return loaded_; }
     /// Looped only when there are extra passes or a control signal is wired (the LoRA / gate weights then matter).
     bool active() const { return loaded_ && (run_passes_ >= 2 || control_); }
+    /// True if any phase (thinking, decayed, or answer) can request a non-zero LoopCD omega.
+    bool cd_active() const {
+        if (!loaded_ || run_passes_ < 2) return false;
+        if (cd_omega_ != 0.0f) return true;
+        if (cd_decay_end_ > cd_decay_start_ && cd_min_omega_ != 0.0f) return true;
+        if (std::isfinite(cd_answer_omega_) && cd_answer_omega_ != 0.0f) return true;
+        return false;
+    }
+    /// Effective LoopCD omega at `gen_tokens` generated tokens (0 during prefill) and `after_think_end`.
+    float effective_cd_omega(int64_t gen_tokens, bool after_think_end) const {
+        if (after_think_end && std::isfinite(cd_answer_omega_)) return cd_answer_omega_;
+        if (cd_decay_end_ <= cd_decay_start_ || cd_decay_end_ <= 0) return cd_omega_;
+        if (gen_tokens <= cd_decay_start_) return cd_omega_;
+        if (gen_tokens >= cd_decay_end_) return cd_min_omega_;
+        const float t = (float) (gen_tokens - cd_decay_start_) / (float) (cd_decay_end_ - cd_decay_start_);
+        return cd_omega_ + t * (cd_min_omega_ - cd_omega_);
+    }
 
     int core_start() const { return core_start_; }
     int core_end() const { return core_end_; }
@@ -151,6 +186,11 @@ public:
     int passes() const { return run_passes_; }
     int trained_passes() const { return trained_passes_; }
     float cd_omega() const { return cd_omega_; }
+    int cd_decay_start() const { return cd_decay_start_; }
+    int cd_decay_end() const { return cd_decay_end_; }
+    float cd_min_omega() const { return cd_min_omega_; }
+    float cd_answer_omega() const { return cd_answer_omega_; }
+    int32_t think_end_id() const { return think_end_id_; }
     int hidden() const { return hidden_; }
     int hc_mult() const { return hc_mult_; }
     int entry_rank() const { return entry_rank_; }
@@ -183,6 +223,9 @@ private:
     int core_start_ = 0, core_end_ = 0, trained_passes_ = 1, run_passes_ = 1, hidden_ = 0, hc_mult_ = 4;
     int entry_rank_ = 0, lora_rank_ = 0;
     float lora_scale_ = 1.0f, cd_omega_ = 0.0f;
+    int cd_decay_start_ = 0, cd_decay_end_ = 0;
+    float cd_min_omega_ = 0.0f, cd_answer_omega_ = NAN;
+    int32_t think_end_id_ = -1;
     bool control_ = false;
     uint64_t weight_bytes_ = 0;
     int device_ = -1;

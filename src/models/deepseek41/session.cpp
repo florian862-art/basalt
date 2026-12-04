@@ -226,7 +226,7 @@ public:
                 const size_t entry_f = 3 * 4 * n + 4 + 4 * (size_t) std::max(la.entry_rank(), 1);
                 ok = buf(loop_anchor_, 4 * n * W) && buf(loop_anchor_pre_, kHcCoef * W) &&
                      buf(loop_entry_sc_, entry_f * W);
-                if (ok && la.passes() >= 2 && la.cd_omega() != 0.0f) ok = buf(loop_prev_, 4 * n * W);
+                if (ok && la.cd_active()) ok = buf(loop_prev_, 4 * n * W);
                 const size_t np = (size_t) la.passes(), cl = (size_t) la.core_len();
                 loop_head_g_.assign((size_t) 2 * kMaxWindow * np * cl * 2, nullptr);
                 loop_tail_g_.assign((size_t) kMaxWindow * np * cl, nullptr);
@@ -432,6 +432,8 @@ public:
             reopen_plan_ = 0;
         }
         in_prompt_ = r.more;
+        gen_pos0_ = r.pos + r.n_tokens;
+        think_end_pos_ = -1;
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
@@ -1642,8 +1644,56 @@ private:
 
     // Rows of a window past `pos` were not accepted: the compressor state keeps only the ones before it. A later position
     // than `pos` drops out of the n-gram history.
+    void note_decode_tokens(const int32_t* tokens, int T, int64_t pos) {
+        if (!m_.loop_active()) return;
+        const int32_t te = m_.loop_adapter()->think_end_id();
+        if (te < 0) return;
+        if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+        if (think_end_pos_ < 0) {
+            for (int t = 0; t < T; ++t) {
+                if (tokens[t] == te) {
+                    think_end_pos_ = pos + t;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool apply_loop_cd_rows(float* x_rows, const float* prev_rows, int T, int64_t pos, cudaStream_t st) {
+        const DsLoopAdapter& la = *m_.loop_adapter();
+        const size_t n = (size_t) g_.n_embd;
+        const auto row_omega = [&](int t) {
+            const int64_t p = pos + t;
+            const int64_t gen = std::max<int64_t>(0, p - gen_pos0_);
+            const bool after_think = think_end_pos_ >= 0 && p >= think_end_pos_;
+            return la.effective_cd_omega(gen, after_think);
+        };
+        const float w0 = row_omega(0);
+        bool uniform = true;
+        for (int t = 1; t < T; ++t)
+            if (row_omega(t) != w0) { uniform = false; break; }
+        if (uniform) {
+            if (w0 == 0.0f) return true;
+            return ds41_loop_cd(x_rows, prev_rows, w0, T, kHcMult, (int) n, x_rows, st);
+        }
+        for (int t = 0; t < T; ++t) {
+            const float wt = row_omega(t);
+            if (wt == 0.0f) continue;
+            const size_t off = (size_t) t * kHcMult * n;
+            if (!ds41_loop_cd(x_rows + off, prev_rows + off, wt, 1, kHcMult, (int) n, x_rows + off, st)) return false;
+        }
+        return true;
+    }
+
     void sync_rewind(int64_t pos) {
-        if (pos == 0) whole_from_ = 0;
+        if (pos == 0) {
+            whole_from_ = 0;
+            gen_pos0_ = 0;
+            think_end_pos_ = -1;
+        } else {
+            if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+            if (pos < gen_pos0_) gen_pos0_ = pos;
+        }
         if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
         for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
             ToCard there(*this, c);
@@ -1862,9 +1912,13 @@ private:
             hc_post(ffn_sum_, x2_, coef_f_[(ce - 1) & 1], kHcCoef, R, (int) n, x_, st);
         }
         set_batch_loop(0, false);
-        if (loop_prev_ && n_passes >= 2 && la.cd_omega() != 0.0f) {
-            if (!ds41_loop_cd(x_, loop_prev_, la.cd_omega(), R, kHcMult, (int) n, x_, stream_))
-                return fail("deepseek41: batch loop_cd failed");
+        if (loop_prev_ && la.cd_active()) {
+            for (int i = 0; i < v.n; ++i) {
+                seg(i)->note_decode_tokens(v.reqs[i].tokens, rows(i), v.reqs[i].pos);
+                const size_t off = (size_t) row0(i) * kHcMult * n;
+                if (!seg(i)->apply_loop_cd_rows(x_ + off, loop_prev_ + off, rows(i), v.reqs[i].pos, stream_))
+                    return fail("deepseek41: batch loop_cd failed");
+            }
         }
         set_batch_loop(0, (n_passes > 1) || la.control());
         for (int il = ce; il < il_hi; ++il)
@@ -2145,8 +2199,9 @@ private:
                 if (core_tail && !run_loop_tail(p, ce - 1, pos, T)) return false;
             }
             ops_->set_loop_state(0, false);
-            if (loop_prev_ && n_passes >= 2 && la.cd_omega() != 0.0f) {
-                if (!ds41_loop_cd(x_, loop_prev_, la.cd_omega(), T, kHcMult, (int) n, x_, stream_))
+            if (loop_prev_ && la.cd_active()) {
+                note_decode_tokens(tokens, T, pos);
+                if (!apply_loop_cd_rows(x_, loop_prev_, T, pos, stream_))
                     return fail("deepseek41: decode loop_cd failed");
             }
             ops_->set_loop_state(0, (n_passes > 1) || la.control());
@@ -2442,6 +2497,8 @@ private:
     std::vector<int32_t> hist_;
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
+    int64_t gen_pos0_ = 0;     ///< position where current turn's generation began (for LoopCD decay schedule)
+    int64_t think_end_pos_ = -1; ///< first position where "</think>" was seen in current turn (-1 = still thinking / unseen)
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},

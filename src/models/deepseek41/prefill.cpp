@@ -139,7 +139,7 @@ public:
                 const size_t entry_sub = std::min<size_t>(C, 1024);
                 ok = buf(cd.loop_anchor, C * 4 * n) && buf(cd.loop_anchor_pre, C * kHcCoef) &&
                      buf(cd.loop_entry_sc, entry_sub * entry_f);
-                if (ok && la.passes() >= 2 && la.cd_omega() != 0.0f) ok = buf(cd.loop_prev, C * 4 * n);
+                if (ok && la.cd_active()) ok = buf(cd.loop_prev, C * 4 * n);
             }
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||

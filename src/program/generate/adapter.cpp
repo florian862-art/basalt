@@ -469,6 +469,24 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.loop_adapter = o.loop_adapter;
         lreq.loop_passes = o.loop_passes;
         lreq.loop_cd_omega = o.loop_cd_omega;
+        lreq.loop_cd_decay_start = o.loop_cd_decay_start;
+        lreq.loop_cd_decay_end = o.loop_cd_decay_end;
+        lreq.loop_cd_min_omega = o.loop_cd_min_omega;
+        lreq.loop_cd_answer_omega = o.loop_cd_answer_omega;
+        lreq.loop_lora_scale = o.loop_lora_scale;
+        if (!o.loop_adapter.empty()) {
+            int32_t te_id = -1;
+            if (const basalt::MetaValue* toks = model_gguf.get("tokenizer.ggml.tokens"); toks && !toks->items.empty()) {
+                for (size_t i = 0; i < toks->items.size(); ++i)
+                    if (toks->items[i].s == "</think>") { te_id = (int32_t) i; break; }
+            } else if (const basalt::core::Json* gk = model_file.meta().get("gguf_kv")) {
+                if (const basalt::core::Json* toks = gk->get("tokenizer.ggml.tokens"); toks && toks->is_array()) {
+                    for (size_t i = 0; i < toks->items.size(); ++i)
+                        if (toks->items[i].s == "</think>") { te_id = (int32_t) i; break; }
+                }
+            }
+            lreq.loop_think_end_id = te_id;
+        }
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
         if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it

@@ -812,6 +812,40 @@ void test_load_upload() {
 
     ad.free();
     check(!ad.is_loaded() && ad.weight_bytes() == 0, "free() clears the bundle");
+
+    // Verify dynamic LoopCD schedule (decay + answer override) and lora_scale_mult.
+    {
+        DsLoopAdapter ad2;
+        basalt::models::deepseek41::DsLoopRuntimeCfg cfg;
+        cfg.cd_omega = 0.30f;
+        cfg.cd_decay_start = 6000;
+        cfg.cd_decay_end = 12000;
+        cfg.cd_min_omega = 0.0f;
+        cfg.cd_answer_omega = 0.0f;
+        cfg.lora_scale_mult = 0.5f;
+        cfg.think_end_id = 128009;
+        std::string s2;
+        const bool ok2 = ad2.upload(h, 2, cfg, 2, s2, err);
+        check(ok2 && ad2.cd_active(), "upload with dynamic LoopCD schedule ok");
+        check(std::fabs(ad2.effective_cd_omega(0, false) - 0.30f) < 1e-6f, "omega before decay_start == 0.30");
+        check(std::fabs(ad2.effective_cd_omega(6000, false) - 0.30f) < 1e-6f, "omega at decay_start == 0.30");
+        check(std::fabs(ad2.effective_cd_omega(9000, false) - 0.15f) < 1e-6f, "omega at midpoint == 0.15");
+        check(std::fabs(ad2.effective_cd_omega(12000, false) - 0.0f) < 1e-6f, "omega at decay_end == 0.0");
+        check(std::fabs(ad2.effective_cd_omega(20000, false) - 0.0f) < 1e-6f, "omega after decay_end == 0.0");
+        check(std::fabs(ad2.effective_cd_omega(500, true) - 0.0f) < 1e-6f, "omega after </think> == answer_omega (0.0)");
+        check(ad2.think_end_id() == 128009, "think_end_id preserved");
+        const DsLayerLoRA* ll2 = ad2.lora_for(0);
+        if (ll2) {
+            const std::vector<float>& hb = h.core_lora.at(0).wq_a.b;
+            std::vector<float> db(hb.size());
+            cudaMemcpy(db.data(), ll2->wq_a.b_eff, hb.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            bool scaled = true;
+            for (size_t i = 0; i < hb.size(); ++i)
+                if (std::fabs(db[i] - hb[i] * 1.0f) > 1e-6f) { scaled = false; break; }   // 2.0 * 0.5 == 1.0
+            check(scaled, "b_eff folds lora_scale * lora_scale_mult (2.0 * 0.5 == 1.0)");
+        }
+        ad2.free();
+    }
     fs::remove_all(dir);
 }
 

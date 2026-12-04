@@ -408,22 +408,28 @@ uint64_t ds41_loop_host_weight_bytes(const DsLoopBundleHost& h) {
 bool DsLoopAdapter::load(const std::string& dir, int expected_n_layers, std::string& summary, std::string& err) {
     DsLoopBundleHost h;
     if (!ds41_loop_parse_host(dir, expected_n_layers, h, err)) return false;
-    return upload(h, h.passes, 0.0f, expected_n_layers, summary, err);
+    DsLoopRuntimeCfg cfg;
+    return upload(h, h.passes, cfg, expected_n_layers, summary, err);
 }
 
-bool DsLoopAdapter::upload(const DsLoopBundleHost& h, int run_passes, float cd_omega, int expected_n_layers,
+bool DsLoopAdapter::upload(const DsLoopBundleHost& h, int run_passes, const DsLoopRuntimeCfg& cfg, int expected_n_layers,
                            std::string& summary, std::string& err) {
     free();
     core_start_ = h.core_start;
     core_end_ = h.core_end;
     trained_passes_ = h.passes;
     run_passes_ = run_passes > 0 ? run_passes : 2;
-    cd_omega_ = cd_omega;
+    cd_omega_ = cfg.cd_omega;
+    cd_decay_start_ = cfg.cd_decay_start;
+    cd_decay_end_ = cfg.cd_decay_end;
+    cd_min_omega_ = cfg.cd_min_omega;
+    cd_answer_omega_ = cfg.cd_answer_omega;
+    think_end_id_ = cfg.think_end_id;
     hidden_ = h.hidden;
     hc_mult_ = h.hc_mult;
     entry_rank_ = h.entry_rank;
     lora_rank_ = h.lora_rank;
-    lora_scale_ = h.lora_scale;
+    lora_scale_ = h.lora_scale * cfg.lora_scale_mult;
     control_ = h.control;
     if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
 
@@ -463,10 +469,16 @@ bool DsLoopAdapter::upload(const DsLoopBundleHost& h, int run_passes, float cd_o
         if (!upload_layer_lora(*this, hl, lora_scale_, loras_[(size_t) L], err)) return false;
 
     loaded_ = true;
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d (trained=%d) core=[%d,%d) hidden=%d hc=%d entries=%d core_lora=%zu coda_lora=%zu scale=%.3f cd_omega=%.3f weight=%llu MiB",
+    char buf[384];
+    std::string sched;
+    if (cd_decay_end_ > cd_decay_start_)
+        sched += " decay=" + std::to_string(cd_decay_start_) + ".." + std::to_string(cd_decay_end_) +
+                 "->" + std::to_string(cd_min_omega_);
+    if (std::isfinite(cd_answer_omega_))
+        sched += " ans_omega=" + std::to_string(cd_answer_omega_) + " (think_end_id=" + std::to_string(think_end_id_) + ")";
+    std::snprintf(buf, sizeof buf, "T=%d (trained=%d) core=[%d,%d) hidden=%d hc=%d entries=%d core_lora=%zu coda_lora=%zu scale=%.3f cd_omega=%.3f%s weight=%llu MiB",
                   run_passes_, trained_passes_, core_start_, core_end_, hidden_, hc_mult_, (int) entries_.size() - 1,
-                  h.core_lora.size(), h.coda_lora.size(), (double) lora_scale_, (double) cd_omega_,
+                  h.core_lora.size(), h.coda_lora.size(), (double) lora_scale_, (double) cd_omega_, sched.c_str(),
                   (unsigned long long) (weight_bytes_ >> 20));
     summary = buf;
     return true;
