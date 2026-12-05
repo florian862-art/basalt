@@ -19,10 +19,10 @@ Sie prüft nach jedem Upstream-Merge/Rebase sowohl **harte Funktions-Invarianten
 
 ```bash
 # 1) ~20s LIVE-SAFE (stoppt keinen laufenden Server):
-#    Repo-Guards, 10 Source-Canaries, 13 CPU-Tests, Config-/Flag-Kompatibilität
+#    Repo-Guards, 16 Source-Canaries (inkl. #1332/#1333, r15 DeepSeek & Loop-Adapter), CPU-Tests, 6-Modell-Config-Guard
 python3 fork/tests/regression-suite/run_regression.py --tier fast --build-dir <build> --bin-dir <bin>
 
-# 2) ~60s CUDA-Parity & Microbenches (#970, #1241, #1141, #1239, #1227):
+# 2) ~60s CUDA-Parity & Microbenches (#970, r15 drawn_drafts, #1241, #1141, #1239, #1227):
 python3 fork/tests/regression-suite/run_regression.py --tier gpu-parity --build-dir <build>
 
 # 3) ~10-12 Min. SCHNELLDURCHLAUF (End-to-End über serve.server, alle 4 Modelle):
@@ -45,7 +45,7 @@ python3 fork/tests/regression-suite/run_regression.py --tier live-full --build-d
 python3 fork/tests/regression-suite/run_regression.py --tier live-smoke --only ernie55,hy4
 
 # Gegen ein fertiges Docker-Image (z. B. neues Release-Image) laufen lassen:
-python3 fork/tests/regression-suite/run_regression.py --tier bench --target-image basalt-test:main-split-r12
+python3 fork/tests/regression-suite/run_regression.py --tier bench --target-image basalt-test:main-split-r15
 ```
 
 ## Auswertung & Reports

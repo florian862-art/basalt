@@ -384,6 +384,48 @@ def run_source_canaries(src: Path) -> list[CheckResult]:
             lambda txt: len(txt) > 100 and "chunk" in txt.lower(),
             "qwen4exp chunk_plan regression test & tail-bug fix present",
         ),
+        (
+            "serve_slot0_zombies_fix",
+            "#1332",
+            "src/program/serve/session_engine.cpp",
+            lambda txt: "merge_prefix_checkpoints" in txt,
+            "Slot-0 solo checkpoint cleanup on park & kv_valid_ guard present",
+        ),
+        (
+            "qwen4exp_grouped_kv_copy_2d",
+            "#1333",
+            "src/core/staged_copy.cpp",
+            lambda txt: "copy_2d" in txt,
+            "2D strided StagedCopy::copy_2d for grouped QsaKvGroup prompt-split present",
+        ),
+        (
+            "ds41_dspark_drawn_drafts",
+            "r15-ds41",
+            "src/models/deepseek41/session.cpp",
+            lambda txt: "drawn_drafts" in txt,
+            "DeepSeek-V4.1 lossless drawn_drafts speculative rejection sampling present",
+        ),
+        (
+            "ds41_split_peershare_prefill",
+            "r15-ds41",
+            "src/models/deepseek41/prefill.cpp",
+            lambda txt: "PeerShare" in txt,
+            "DeepSeek-V4.1 split-mode prefill PeerShare & workspace aliasing present",
+        ),
+        (
+            "loop_adapters_opt_in",
+            "r15-loop",
+            "src/models/deepseek41/session.cpp",
+            lambda txt: "loop_adapter" in txt,
+            "Opt-in Recurrent Loop Adapter integration present (deepseek41)",
+        ),
+        (
+            "serve_thinking_stagnation_guards",
+            "r15-loop",
+            "serve/config.py",
+            lambda txt: "thinking-max-codeblocks" in txt and "thinking-repeat-chars" in txt,
+            "Server thinking stagnation guards (--thinking-max-codeblocks / --thinking-repeat-chars) present",
+        ),
     ]
     out: list[CheckResult] = []
     for name, pr, rel, pred, desc in canaries:
@@ -490,8 +532,10 @@ def run_config_guard(
             m_issues.append(f"kv={m.get('kv')} != {req['kv']}")
         if "min_parallel" in req and (m.get("parallel") or 0) < req["min_parallel"]:
             m_issues.append(f"parallel={m.get('parallel')} < {req['min_parallel']}")
-        if "min_max_running" in req and (m.get("max-running") or 0) < req["min_max_running"]:
+        if "min_max_running" in req and (m.get("max-running") or m.get("parallel") or 0) < req["min_max_running"]:
             m_issues.append(f"max-running={m.get('max-running')} < {req['min_max_running']}")
+        if req.get("require_loop_adapter") and not m.get("loop-adapter"):
+            m_issues.append("loop-adapter missing")
         if (m.get("spec") or 0) < req["min_spec"]:
             m_issues.append(f"spec={m.get('spec')} < {req['min_spec']}")
         if (m.get("vram-reserve-mib") or 0) < req["min_vram_reserve_mib"]:
@@ -1219,8 +1263,8 @@ def main() -> int:
     ap.add_argument("--build-dir", type=Path, default=default_build, help="CMake build directory (unit & parity tests)")
     ap.add_argument("--bin-dir", type=Path, default=default_bin, help="Directory holding compiled `basalt` and `basalt-bench`")
     ap.add_argument("--target-image", type=str, default=None,
-                    help="Finished Docker image (e.g. basalt-test:main-split-r12) instead of --build-dir/--bin-dir")
-    ap.add_argument("--runtime-image", type=str, default=os.environ.get("BASALT_RUNTIME_IMAGE", "basalt-test:main-split-r11"))
+                    help="Finished Docker image (e.g. basalt-test:main-split-r15) instead of --build-dir/--bin-dir")
+    ap.add_argument("--runtime-image", type=str, default=os.environ.get("BASALT_RUNTIME_IMAGE", "basalt-test:main-split-r15"))
     ap.add_argument("--cuda-base-image", type=str, default=os.environ.get("BASALT_CUDA_BASE_IMAGE", "strata3-base:proven"))
     ap.add_argument("--live-container", type=str, default=os.environ.get("BASALT_LIVE_CONTAINER", "basalt"))
     ap.add_argument("--env-file", type=Path, default=Path(os.environ.get("BASALT_ENV_FILE", str(Path.home() / "ai-stack/strata4/.env"))))

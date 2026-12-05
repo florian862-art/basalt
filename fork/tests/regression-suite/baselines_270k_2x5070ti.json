@@ -1,9 +1,9 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "profile": "Intel Core Ultra 7 270K Plus (8P+16E) + 2x RTX 5070 Ti 16GB @ 300W + 183 GiB DDR5",
-  "reference_tag": "consolidated-2026-12-04-v2",
-  "reference_commit": "b7a7fa2c",
-  "updated": "2026-12-04",
+  "reference_tag": "consolidated-2026-12-05-r15",
+  "reference_commit": "c42cff04",
+  "updated": "2026-12-05",
   "hardware": {
     "expected_gpus": 2,
     "p_cores": 8,
@@ -17,16 +17,25 @@
       "pool-affinity": "auto",
       "pool-workers": 15,
       "min_ram_reserve_mib": 6144,
-      "min_peer_reserve_mib": 300
+      "min_peer_reserve_mib": 400
     },
     "models": {
       "qwen3.8-flash-next-nvfp4-nvfp4": {
         "gpu-mode": "peer",
         "kv": "int8",
-        "min_parallel": 3,
+        "min_max_running": 3,
         "min_spec": 8,
         "min_vram_reserve_mib": 256,
         "min_conversation_cache_mib": 4096
+      },
+      "qwen3.8-flash-next-looped": {
+        "gpu-mode": "peer",
+        "kv": "int8",
+        "min_max_running": 2,
+        "min_spec": 8,
+        "min_vram_reserve_mib": 256,
+        "min_conversation_cache_mib": 4096,
+        "require_loop_adapter": true
       },
       "hy4-flash-nvfp4": {
         "gpu-mode": "split",
@@ -49,6 +58,14 @@
         "min_max_running": 3,
         "min_spec": 8,
         "min_vram_reserve_mib": 256
+      },
+      "DeepSeek-V4.1-Flash-1017-Looped": {
+        "gpu-mode": "split",
+        "kv": "fp8",
+        "min_max_running": 2,
+        "min_spec": 8,
+        "min_vram_reserve_mib": 256,
+        "require_loop_adapter": true
       }
     }
   },
@@ -60,6 +77,10 @@
       "ref_t1_us": 5.94,
       "max_t4096_us": 2600.0,
       "ref_t4096_us": 1957.62
+    },
+    "ds41_dspark_parity": {
+      "pr": "r15-drawn-drafts",
+      "required_pattern": "ok|PASS|0 fail"
     },
     "ernie55_kernels_parity": {
       "pr": "#1241",
@@ -183,7 +204,7 @@
         "max-context": 262144,
         "kv": "int8",
         "fit-max-tokens": true,
-        "parallel": 3,
+        "max-running": 3,
         "spec": 8,
         "vram-reserve-mib": 300,
         "conversation-cache-mib": 4096,
@@ -193,7 +214,7 @@
       "engine_config": {
         "pool-affinity": "auto",
         "pool-workers": 15,
-        "peer-reserve-mib": 350,
+        "peer-reserve-mib": 420,
         "ram-reserve-mib": 8192
       },
       "invariants": {
@@ -322,6 +343,8 @@
         "fit-max-tokens": true,
         "max-running": 3,
         "spec": 8,
+        "draft-experts": 64,
+        "split-peer-fetch": 0,
         "vram-reserve-mib": 256,
         "ram-reserve-mib": 6144,
         "conversation-cache-mib": 1536,
@@ -331,7 +354,7 @@
       "engine_config": {
         "pool-affinity": "auto",
         "pool-workers": 15,
-        "peer-reserve-mib": 350,
+        "peer-reserve-mib": 420,
         "ram-reserve-mib": 8192
       },
       "invariants": {
