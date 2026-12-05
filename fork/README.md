@@ -255,6 +255,22 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
 
 ### 6. Ordnerstruktur & weiterführende Dateien
 
+```text
+fork/
+├── README.md                                       # Hauptübersicht, PR-Status-Tabelle & Home-Rig-/HP-Z4-Referenzconfigs
+├── documentation/
+│   ├── LOOP-ADAPTERS.md                            # Loop-Adapter-Doku (CLI, Adapter-Quellen, MIT-Lizenzen, 80/80-Summary)
+│   ├── LOOP-HALLUCINATION-ANALYSIS.md              # Postmortem & Sampling-Playbook
+│   ├── MODELS-AND-EVALS.md                         # HF-Modellkarten, Hy4 & DeepSeek UD-Q2_K_XL KLD-Evaluierungen
+│   └── PERFORMANCE.md                              # Komplette Performance-Referenzkarte (Stock + Looped r15, Arrow Lake)
+└── tests/
+    ├── README.md                                   # Einstiegspunkt für alle Fork-Tests & Referenzen
+    ├── regression-suite/                           # 5-stufige Regressions- & Benchmark-Suite
+    ├── intelligence-bench/                         # LiveCodeBench-v6-Runner (lcb_eval.py, build_report.py, sets/)
+    └── reference-results/
+        └── looping-2026-12-05-r15/                 # Komplette 80/80-Referenzergebnisse, Lösungen, Configs & Engine-Logs
+```
+
 #### [`documentation/`](documentation/)
 - **[`documentation/LOOP-ADAPTERS.md`](documentation/LOOP-ADAPTERS.md):** Komplette Loop-Adapter-Dokumentation (Quellen & MIT-Lizenzen, CLI-Referenz & Startbefehle, 80/80 LiveCodeBench-v6-Auswertung inkl. Laufzeit pro Schwierigkeitsstufe & Qualitäts-Ranking).
 - **[`documentation/PERFORMANCE.md`](documentation/PERFORMANCE.md):** Komplette Performance-Referenzkarte (Stock + Looped `r15`, 80/80 LiveCodeBench-v6-Overnight-Vergleich, Arrow-Lake-ABBA-Studien `#1218` & `#1236`, Long-Context- und Hybrid-Pack-Messwerte).
