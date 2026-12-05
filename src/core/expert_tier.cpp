@@ -1322,11 +1322,11 @@ void ExpertTier::pump(int layer, int pieces) {
 int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
-    // Only block PCIe fetch when frozen or when this layer actually has an async file read in flight;
-    // when partial spill opens the file tier (e.g. 1-5% of experts) but every miss in this layer is
-    // already pinned in RAM, keep serving RAM misses over PCIe instead of dropping to 100% CPU.
-    if (!core::policy::fetch_allowed(s_.diag_tier_frozen, reads_.is_open() ? lk.reading : nullptr, lk.k)) return 0;
+    // Only allow partial-spill PCIe fetch when non-evicting fetch_scratch is available and no async file read is in
+    // flight for this layer; without fetch_scratch, claim() evictions thrash VRAM hit rate under partial spill.
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_cap_ > 0;
+    if (reads_.is_open() && !use_scratch) return 0;
+    if (!core::policy::fetch_allowed(s_.diag_tier_frozen, reads_.is_open() ? lk.reading : nullptr, lk.k)) return 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
     // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
@@ -1367,8 +1367,8 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
         });
     }
     const auto earns_slot = [&](int i) -> bool {
+        if (reads_.is_open()) return false;
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
-        if (reads_.is_open() && s_.admit_uses == 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && !looks_.empty()) {
             uint64_t best = 0;
             const int32_t vs = oldest_slot(layer, /*homes_too=*/false, best);
