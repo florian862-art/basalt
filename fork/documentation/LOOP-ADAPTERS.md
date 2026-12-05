@@ -6,14 +6,20 @@ Vollständige Dokumentation, Konfiguration, CLI-Referenz und Benchmark-Ergebniss
 
 ---
 
-## 1. Unterstützte Modelle, Community-Adapter & Lizenzen
+## 1. Unterstützte Modelle, Adapter-Quellen, Versionen & Lizenzen
 
-Die Adapter-Gewichte liegen nicht in diesem Git-Repo, sondern werden unverändert von Hugging Face geladen (alle unter **MIT-Lizenz**):
+Die Adapter-Gewichte liegen nicht in diesem Git-Repo, sondern werden **bitgenau unverändert** von Hugging Face geladen (alle unter **MIT-Lizenz**):
 
-| Modell | Format | Empfohlener Checkpoint (MIT) | Geloofte Layer | Besonderheiten |
+| Modell & Rolle | Hugging-Face-Repo & Autor (MIT) | Version / Checkpoint / Format | Geloofte Layer | Verifizierte Prüfsumme & HF-Revision |
 |---|---|---|---|---|
-| **DeepSeek-V4.1-Flash-1017** (`UD-IQ2_XXS` / `UD-Q2_K_XL`) | `sushi-dsv41-loop-v1` *(Ordner: `loop.json`, `entry.safetensors`, `core/`, `coda/`)* | [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) — **`r5a-000250`** | Core `L24–35` (`12` Layer) + Coda `L36–39` (`4` Layer) | Trainiert bis `passes=3`; auf 2-Bit `UD-IQ2_XXS` stabiler als `r5a-000300` |
-| **Qwen3.8-Flash-Next** (`NVFP4-DQ6_K`) | `alesha-v3` *(Einzeldatei `.safetensors` + Sidecar `.json`)* | [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) — **`merged_v31`** *(Basis: [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next))* | Core `L16–31` (`16` Layer) + Coda `L32–39` (`8` Layer) | Continual-Merged-Adapter `v3.1` (`T_max=9`), kompatibel mit MTP & 2-GPU 50/50 Prompt-Split |
+| **DeepSeek-V4.1-Flash** *(aktiv & empfohlen)* | [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) *(Jason Titus)* | **`r5a-000250`** *(Step `250`, Format `sushi-dsv41-loop-v1`, trainiert bis `passes=3`)* | Core `L24–35` (`12`L) + Coda `L36–39` (`4`L) | `entry_sha256`: `53498f139916…293c073f3e` · HF-Rev [`d5e365f0`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/tree/d5e365f06811171207f852a415678db3db4d2b28) |
+| **DeepSeek-V4.1-Flash** *(Alternative, getestet)* | [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) *(Jason Titus)* | **`r5a-000300`** *(Step `300`, Format `sushi-dsv41-loop-v1`, `passes=3`)* | Core `L24–35` (`12`L) + Coda `L36–39` (`4`L) | `entry_sha256`: `70ff56c95a45…4af8b8a4fe` · HF-Rev [`d5e365f0`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/tree/d5e365f06811171207f852a415678db3db4d2b28) |
+| **Qwen3.8-Flash-Next** *(aktiv & empfohlen)* | [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) *(Jason Titus)* | **`merged_v31`** *(`version: 3`, `continual_merged_adapter_v3.1`, Step `24`, `ckpt_merge_0024.safetensors`, Format `alesha-v3`, `T_max=9`)* | Core `L16–31` (`16`L) + Coda `L32–39` (`8`L) | `ckpt_final.safetensors` SHA-256: `43d88b48fac6…fa467aca81` · HF-Rev [`a54edcdd`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next/tree/a54edcdd16e8336bb41bb128c9a1451f8b56bc1b) |
+| **Qwen3.8-Flash-Next** *(Original-Basis)* | [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) *(Alexey Fateev / `@superalesha`)* | **`alesha_v3`** *(`version: 3`, `stage: flash_stage2_rlvr`, Step `200`, `ckpt_final.safetensors`, Format `alesha-v3`)* | Core `L16–31` (`16`L) + Coda `L32–39` (`8`L) | HF-Rev [`6dd1db3e`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next/tree/6dd1db3e9e66ae80e29cfc816f604cc0960e0cec) |
+
+**Zugehörige Upstream- & Forschungsquellen:**
+* **Qwen3.8 Basalt-Basis-Integration:** Community-PR [`jesdga95/basalt#1219`](https://github.com/jesdga95/basalt/pull/1219) (`gynchiii` & Alexey Fateev, Commit `1b69f82c`)
+* **LoopCD-Hidden (Contrastive Decoding über Loop-Passes):** [`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)
 
 ---
 
