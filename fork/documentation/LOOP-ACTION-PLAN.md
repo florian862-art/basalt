@@ -42,9 +42,16 @@ Konsolidierter Maßnahmenplan aus der Entwicklung von **Looped DeepSeek-V4.1-Fla
 | **Phase A — Config-Sweep (`drawn_drafts` + `dexp=64`)** | Lossless DSpark `drawn_drafts` (`996339c4`), `--draft-experts 64` (vs. `32`/`96`), `T=0.7 / top-k=64 / min-p=0.05` | ✅ **Erledigt** | `+6–14 pp` Acc / `+3–9,4 %` `tok/s` durch `drawn_drafts`; **`+20,6 %`** auf Deutsch durch `dexp=64` (`96` OOM auf 16 GB, auf 32-GB-Z4 testbar) |
 | **Phase B1 — Split-Mode `PeerShare`** | Temporäres Idle-Card-Borrowing im `--gpu-mode split`-Prefill (0 MiB Decode-VRAM-Overhead, `dee64dd3`) | ✅ **Erledigt** | **`+12 %` bis `+17,9 %`** schnellerer Prefill auf Stock & Looped |
 | **Phase B2 — Windowed Short-Prompt (`< 48` tok)** | Kurze Follow-up-Turns in 8er-Decode-Fenstern ohne `3,36 GiB` VRAM-Tier-Lend (`dee64dd3`) | ✅ **Erledigt** | `lends=0`, keine Hot-Expert-Eviction, keine Reclaim-Warnungen |
-| **Phase B3 — Decode-Mikro-Optimierungen** | `fetch_scratch=16`, Background-Joiner-Thread, Split-Mode Peer-Fetch (`--split-peer-fetch N`, `ede553c7`) | ✅ **Abgeschlossen** | `fetch_scratch` & Joiner-Thread verworfen (langsamer); **`--split-peer-fetch N`** als sauberes Opt-in (`Default 0` auf Dual-Channel DDR5, `2` für Quad-Channel HP Z4 / schmale PCIe-Links) |
+| **Phase B3 — Decode-Mikro-Optimierungen** | `fetch_scratch=16` + `admit_uses=2` (`B3-1`), Background-MoE-Joiner-Thread (`B3-2`), Split-Mode Peer-Fetch (`--split-peer-fetch N`, `ede553c7`) | ✅ **Abgeschlossen** | `B3-1` & `B3-2` sauber A/B-verworfen (Details siehe § 2.3); **`--split-peer-fetch N`** als sauberes Opt-in (`Default 0` auf Dual-Channel DDR5, `2` für Quad-Channel HP Z4 / schmale PCIe-Links) |
 | **Phase B4 — Prefill-Workspace-Aliasing (`19*n → 11*n`)** | Strikt disjunkte Single-Stream-Scratch-Buffer (`6a558ad2`) | ✅ **Erledigt** | **`−1,25 GiB/GPU`** bei 8K-Chunks → volle `8K`-Chunks + `PeerShare` trotz `dexp=64`: **`2.704,8 tok/s` (`+22,1 %`, `3.455` Peak)** @ 99K Looped-Prefill |
 | **Paket 3 — `P3.1` 2-GPU Chunk-Pipelining** | Überlappung Chunk `c` (Card 1) & `c+1` (Card 0) | ⏭️ **Abgelöst durch B1+B4** | Mit `PeerShare` (B1) + `8K`-Aliasing (B4) rechnen bereits beide GPUs im Split-Prefill parallel am DDR5-Bandbreitenlimit (`3,45K t/s` Peak) — extra Chunk-Pipelining lohnt den Komplexitätsaufwand nicht mehr |
+
+### 2.3 Dokumentierte Negativ-Ergebnisse (Phase B3 — bewusst verworfen)
+
+Damit diese Ideen später nicht versehentlich erneut implementiert werden:
+
+* **`B3-1` (`fetch_scratch = 16` + `admit_uses = 2` auf `deepseek41`):** Kostete ~`348 MiB` VRAM (`~21 MiB/Experte` → 1 permanenter VRAM-Slot/Layer weniger auf 16 GB) und bremste das Topic-Warmup deutlich (`−4,9` bis `−9,9 pp` VRAM-Hitrate; `Loop64 Live Free 45,7 → 39,6 t/s`, `Stock64 Free 58,5 → 52,8 t/s`). `admit_uses = 2` schadet plattformübergreifend; die `fetch_scratch`-Mechanik existiert ohnehin bereits in `src/core/expert_tier.cpp` (genutzt von ERNIE-5.5) und wäre auf 32–96-GB-Karten bei Bedarf ein 1-Zeilen-Test (`s.fetch_scratch = 8;` ohne `admit_uses = 2`), lohnt aber kein eigenes CLI-Flag.
+* **`B3-2` (Background-MoE-Joiner-Thread):** `Loop64 Greedy DE 44,9 → 44,5 t/s`, `Live DE 46,1 → 44,6 t/s`, `Stock64 57,3 → 56,4 t/s`. Ein direkter `cudaGraphLaunch` (~`3 µs`) ist auf jeder Plattform schneller als ein Mutex-/Condition-Variable-Thread-Wakeup (~`5–15 µs` OS-Jitter) — dauerhaft verworfen.
 
 ---
 
