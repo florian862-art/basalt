@@ -11,6 +11,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -624,7 +625,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     // the grouped kernels take every layer's routed pair: refuse an unsupported pack at load, not at the first token
     for (int l = 0; l < g.n_layers; ++l) {
         const ExpertLayer& e = pack_.experts[(size_t) l];
-        if (!basalt::kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
+        // the EXL3 and STQ-Trellis types are covered by exl3_expert_supported only
+        const bool exl3 = basalt::kernels::cpu::exl3_supported(e.gu_type) || basalt::kernels::cpu::stq_pair_supported(e.gu_type);
+        if (!(exl3 ? basalt::kernels::exl3_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)
+                   : basalt::kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp))) {
             err = "layer " + std::to_string(l) + ": no grouped expert kernels for gate/up " +
                   std::string(basalt::ggml_type_name((uint32_t) e.gu_type)) + " (" + std::to_string(e.gu_type) +
                   "), down " + std::string(basalt::ggml_type_name((uint32_t) e.d_type)) + " (" + std::to_string(e.d_type) + ")";
