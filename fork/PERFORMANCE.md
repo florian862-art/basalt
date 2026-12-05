@@ -1,6 +1,6 @@
-# Basalt Fork — Baseline-Performance-Referenz (`consolidated-2026-12-04-v2`)
+# Basalt Fork — Performance-Referenz (`feat/basalt-all-in-one`, Stand `r15` / 2026-12-05)
 
-Vollständige Zusammenstellung aller gemessenen Baseline-Performance-Werte des konsolidierten Feature-Branches [`feat/basalt-all-in-one`](README.md) (Snapshot-Tag **`consolidated-2026-12-04-v2`**, Commit `b7a7fa2c`). Diese Werte dienen zugleich als Referenz-Baselines für die automatisierte Regressions-Suite unter [`regression-suite/`](regression-suite/README.md).
+Vollständige Zusammenstellung aller gemessenen Performance-Werte des konsolidierten Feature-Branches [`feat/basalt-all-in-one`](README.md) (Basis-Snapshot **`consolidated-2026-12-04-v2`**, Commit `b7a7fa2c`, erweitert um das DeepSeek-`r15`-Paket und die opt-in Recurrent Loop Adapters). Diese Werte dienen zugleich als Referenz-Baselines für die automatisierte Regressions-Suite unter [`regression-suite/`](regression-suite/README.md).
 
 ---
 
@@ -21,10 +21,12 @@ Vollständige Zusammenstellung aller gemessenen Baseline-Performance-Werte des k
 | Modell & Pack | RAM + VRAM | Betriebsart (`basalt_config.json`) | Prefill (16K–172K) | Decode Short-Ctx | Decode Long-Ctx (>100K) | Parallel-Betrieb |
 |---|---:|---|---:|---:|---:|---:|
 | **Qwen3.8-Flash-Next** (`NVFP4-DQ6_K`) | ~63–69 GiB | `peer` (`0,1`), `kv int8`, `spec 8`, `parallel 3` | **`2.440–2.856 t/s`** (16K) | **`133–193 t/s`** | **`138–151 t/s`** (@ 111–120K) | bis `3×` parallel (`~200–240 t/s` gesamt) |
+| **Qwen3.8-Flash-Next Looped** (`merged_v31`, 2p) | ~69 GiB | `peer` (`0,1`), `kv int8`, `spec 8`, `cd=0.25` | 2-GPU 50/50 Split | **`108,5 t/s`** (LCB) | — | bis `2× 262K` |
 | **Hy4-flash Compact** (`25L Q4_K / 16L Q3_K`) | `78,2 GiB` | `split` (`1,0`), `kv fp8`, `spec 8`, `parallel 2` | **`1.842 t/s`** (16K) | **`71–124 t/s`** (`305` VRAM-Slots) | — | `2×` Split-Pipeline |
 | **Hy4-flash Quality** (`25L Q5_K / 16L Q4_K-Q5_K`) | `98,2 GiB` | `split` (`1,0`), `kv fp8`, `spec 8`, `parallel 2` | **`1.627–1.834 t/s`** (16K) | **`54–79 t/s`** live · `35–39 t/s` frozen | — | `2×` Split-Pipeline |
 | **Hy4-flash Stock** (`NVFP4`) | `85,4 GiB` | `split` (`1,0`), `kv fp8`, `spec 8`, `parallel 2` | **`1.883 t/s`** (157K) | **`46–55 t/s`** | **`41–43 t/s`** (@ 158–177K) | `2×` Split-Pipeline |
-| **DeepSeek-V4.1-Flash** (`UD-IQ2_XXS`) | `266 GiB` Disk | `split` (`1,0`), `kv fp8`, `spec 8`, `max-running 3` | **`1.990–2.442 t/s`** (24K–103K) | **`50–57 t/s`** | — | bis `3× 262K` (KV-Pool) |
+| **DeepSeek-V4.1-Flash** (`UD-IQ2_XXS`, `r15`) | `266 GiB` Disk | `split` (`1,0`), `kv fp8`, `spec 8`, `dexp=64` | **`2.314–2.827 t/s`** (`8K`+PeerShare) | **`55–71,4 t/s`** (`drawn_drafts`) | — | bis `3× 262K` (KV-Pool) |
+| **DeepSeek-V4.1-Flash Looped** (`r5a-250`, `r15`, 2p) | `266 GiB` Disk | `split` (`1,0`), `kv fp8`, `spec 8`, `dexp=64`, `cd=0.25` | **`2.704,8 t/s`** @ 99K (`3.455` Peak) | **`57,4 t/s`** (LCB) | **`48–50 t/s`** (@ 166K) | bis `2× 262K` |
 | **ERNIE-5.5-Flash** (`MXFP4`) | `152,6 GiB` | `split` (`0,1`), `kv fp8`, `spec 8`, `parallel 2` | **`843–1.253 t/s`** (16K–172K) | **`47–57 t/s`** | **`40–55 t/s`** (@ 98K–172K) | **`51–54 t/s`** (2× 172K parallel) |
 
 ---
@@ -73,15 +75,27 @@ Vollständige Zusammenstellung aller gemessenen Baseline-Performance-Werte des k
   - Split Decode: **`72,4 / 123,9 / 70,9 tok/s`** (`conv / struct / prose`), `pp16K` **`1.842 tok/s`**.
 
 ### 3.4 DeepSeek-V4.1-Flash-1017 (`UD-IQ2_XXS`, `266 GiB`)
-- **Live 2-GPU Split (`1,0`, `max-running 3`, `kv fp8`, `262K`, inkl. `#1190`, `#1140`, `#970`):**
-  - Decode (7K–45K): **`49,7–56,5 tok/s`** (`9.557` Tokens @ **`56,4 tok/s`**).
-  - Prefill (`#1190` 8K Solo-Grid + Cross-Chunk Engram-Prefetch): **`2.314 tok/s`** @ 24K, **`2.442 tok/s`** @ 45K, **`1.990 tok/s`** @ 103K (**`+38 % bis +52 %`** gegenüber `1.393 tok/s` Regression).
+- **Live 2-GPU Split (`1,0`, `kv fp8`, `spec 8`, `dexp=64`, `r15` inkl. `drawn_drafts`, Split `PeerShare`, `19*n → 11*n` Prefill-Aliasing):**
+  - Stock Decode: **`55–71,4 tok/s`** (LCB v6 gewichtet `71,4 t/s`, `acc = 77 %`, `hit = 76,0 %`); Prefill-8K-Chunks **`2.680–2.827 tok/s`** (`+37 %` vs. 4K-Split).
+  - Looped (`r5a-000250`, 2 Passes, `cd=0.25`): **`57,4 tok/s`** (LCB v6, `acc = 79 %`, `hit = 78,5 %`), **`48,3–50,0 tok/s`** @ 166K Kontext; **99K Looped-Prefill `2.704,8 tok/s`** (`36,66 s`, **`+22,1 %`** vs. `r14`, Peak **`3.455 tok/s`** pro 8K-Chunk, `−1,25 GiB/GPU` Workspace).
   - 2-GPU Peer-Mode (`#1140`): `tg conv` **`+8,3 %`**, `tg prose` **`+4,3 %`** (Split `+1,2 % / +2,4 %`).
 - **CUDA-Router-Microbench (`#970`, `ds41_router_parity`, 1× RTX 5070 Ti @ 300 W, bit-identisch):**
   - `T = 1`: **`5,94 µs/call`** (`1326,6 GB/s`, cold gate `12,39 µs`)
   - `T = 4`: **`9,82 µs/call`** (`809,5 GB/s`, cold gate `14,37 µs`)
   - `T = 68`: **`45,72 µs/call`** (`202,5 GB/s`)
   - `T = 256 / 512 / 1024 / 4096` (cold gate): **`155,4 / 244,3 / 435,8 / 1957,6 µs/call`**
+
+### 3.5 Recurrent Loop Adapters — 80/80 LiveCodeBench-v6-Vergleich (`r15`, 2026-12-05)
+Stratifiziertes 20-Aufgaben-Set (4 Ultra-Hard, 6 Hard, 6 Medium, 4 Easy), `max_tokens = 49.152`, `reasoning_effort = high`, unseeded (`drawn_drafts` aktiv), `pool-workers = 15`:
+
+| Arm (`r15`) | Effektiv gelöst† | Hard + UH† | 48K Cap-Hits | Ø Tokens | Decode (gew.) | Gesamt-Wall |
+|---|---:|---:|---:|---:|---:|---:|
+| **`dsv41_looped`** (`r5a-250`, 2p, `ω=0.25`, `dexp=64`) | **`20/20` (100 %)** | **`10/10`** | **0** | **`11.098`** | `57,4 t/s` | **`65,4 min`** *(−11 % vs. DS Stock)* |
+| **`dsv41_stock`** (`spec=8`, `dexp=64`) | `19/20` (95 %) | `9/10` | **0** | `15.621` | `71,4 t/s` | `73,7 min` |
+| **`qwen38_looped`** (`merged_v31`, 2p, `ω=0.25`, MTP) | `17/20` (85 %) | `7/10` | 3 | `18.802` | `108,5 t/s` | `58,3 min`\* *(roh `74,4 min`)* |
+| **`qwen38_stock`** (`spec=8`, MTP) | `15/20` (75 %) | `5/10` | 5 | `22.549` | `151,5 t/s` | `49,9 min` |
+
+*† Bereinigt um `abc392_f` (2 fehlerhafte LCB-v6-Datensatz-Testfälle verletzen `1 <= P_i <= i`; alle 4 Arme bestehen `40/40` gültige Testfälle). \* Bereinigt um zwei Attempt-1-Retries vor Anhebung von `max-context` auf `262144`.*
 
 ---
 
