@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/models/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
+      "alias": "dsv41",
+      "gpu": "1,0",
+      "gpu-mode": "split",
+      "max-context": 65536,
+      "kv": "fp8",
+      "fit-max-tokens": true,
+      "max-running": 1,
+      "spec": 8,
+      "draft-experts": 64,
+      "split-peer-fetch": 2,
+      "vram-reserve-mib": 256,
+      "ram-reserve-mib": 6144,
+      "conversation-cache-mib": 0,
+      "conversation-cache-slots": 0,
+      "temperature": 0.7,
+      "top-p": 0.95,
+      "top-k": 64,
+      "min-p": 0.05
+      , "loop-adapter": "/models/adapters/Looped-DeepSeek-V4.1-Flash/r5a-000250", "loop-passes": 2, "loop-cd-omega": 0.25, "loop-cd-decay-start": 6000, "loop-cd-decay-end": 12000, "loop-cd-min-omega": 0.0, "loop-cd-answer-omega": 0.0
+    }
+  ],
+  "engine": {
+    "pool-affinity": "auto",
+    "pool-workers": 15,
+    "peer-reserve-mib": 420,
+    "ram-reserve-mib": 8192,
+    "conversation-cache-disk-mib": 0,
+    "answer-room": 0
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 18081,
+    "allowed-host": "*",
+    "max-payload-mib": 64
+  }
+}

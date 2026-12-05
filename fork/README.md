@@ -255,6 +255,7 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
 
 ### 6. Weiterführende Dateien
 - **[`LOOP-ADAPTERS.md`](LOOP-ADAPTERS.md):** Komplette Loop-Adapter-Dokumentation (Quellen & MIT-Lizenzen, CLI-Referenz & Startbefehle, 80/80 LiveCodeBench-v6-Auswertung inkl. Laufzeit pro Schwierigkeitsstufe & Qualitäts-Ranking).
+- **[`intelligence-bench/README.md`](intelligence-bench/README.md):** Reproduzierbarer LiveCodeBench-v6-Intelligenztest (`lcb_eval.py`, `build_report.py`, `overnight20`/`smoke4`/`fast4`) inkl. vollständiger 80/80-Referenzergebnisse & Engine-Logs unter [`intelligence-bench/reference-2026-12-05-r15/`](intelligence-bench/reference-2026-12-05-r15/).
 - **[`PERFORMANCE.md`](PERFORMANCE.md):** Komplette Performance-Referenzkarte (Stock + Looped `r15`, 80/80 LiveCodeBench-v6-Overnight-Vergleich, Arrow-Lake-ABBA-Studien `#1218` & `#1236`, Long-Context- und Hybrid-Pack-Messwerte).
 - **[`MODELS-AND-EVALS.md`](MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen inkl. `DeepSeek UD-Q2_K_XL + Q5_K` und Quant-Vergleiche.
 - **[`LOOP-HALLUCINATION-ANALYSIS.md`](LOOP-HALLUCINATION-ANALYSIS.md):** Vollständige Postmortem- & Bisektions-Analyse zu Looped-DeepSeek-Halluzinationen und Draft-Acceptance-Einbrüchen (inkl. PR #1332/#1333, Stufen 0–4, Tail-Masse-Beweis und Diagnose-Playbook).
