@@ -13,7 +13,7 @@ Reproduzierbarer Coding- & Reasoning-Intelligenztest gegen beliebige laufende Ba
 | [`sets/overnight20.txt`](sets/overnight20.txt) | Stratifiziertes **20-Aufgaben-Referenzset** (`4` Ultra-Hard, `6` Hard, `6` Medium, `4` Easy — AtCoder & LeetCode) |
 | [`sets/smoke4.txt`](sets/smoke4.txt) | `4` Ultra-Hard-Aufgaben für schnelle Qualitäts-Stichproben (~20–30 min) |
 | [`sets/fast4.txt`](sets/fast4.txt) | `4` Easy-Aufgaben für Smoke-Checks (~30 s) |
-| [`reference-2026-12-05-r15/`](reference-2026-12-05-r15/) | Vollständige Referenz-Ergebnisse (`REPORT.md`, alle 4×20 `results.jsonl` inkl. generiertem Code, `summary.json`, `cfg_*.json`, Engine-Logs `log_*.txt` & `overnight_master.log`) |
+| [`reference-2026-12-05-r15/`](reference-2026-12-05-r15/) | Vollständige Referenz-Ergebnisse (`REPORT.md`, alle 4×20 `results.jsonl` inkl. generiertem Code, `summary.json`, `cfg_*.json`, Engine-Logs `log_*.txt` & `overnight_master.txt`) |
 
 ---
 

@@ -99,4 +99,4 @@ Auswertung aller 4 Arme auf den **4 gemeinsam gelösten Hard/Ultra-Hard-Aufgaben
 - Ergebnisse (alle 4 Arme, inkl. Lösungen & Timings): [`out_dsv41_looped/`](out_dsv41_looped/), [`out_dsv41_stock/`](out_dsv41_stock/), [`out_qwen38_looped/`](out_qwen38_looped/), [`out_qwen38_stock/`](out_qwen38_stock/)
 - Engine-Logs: [`log_dsv41_looped.txt`](log_dsv41_looped.txt), [`log_dsv41_stock.txt`](log_dsv41_stock.txt), [`log_qwen38_looped.txt`](log_qwen38_looped.txt), [`log_qwen38_stock.txt`](log_qwen38_stock.txt)
 - Server-Konfigurationen: [`cfg_dsv41_looped.json`](cfg_dsv41_looped.json), [`cfg_dsv41_stock.json`](cfg_dsv41_stock.json), [`cfg_qwen38_looped.json`](cfg_qwen38_looped.json), [`cfg_qwen38_stock.json`](cfg_qwen38_stock.json)
-- Supervisor-Ablaufprotokoll: [`overnight_master.log`](overnight_master.log)
+- Supervisor-Ablaufprotokoll: [`overnight_master.txt`](overnight_master.txt)
