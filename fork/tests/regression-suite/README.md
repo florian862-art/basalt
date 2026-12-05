@@ -20,36 +20,36 @@ Sie prüft nach jedem Upstream-Merge/Rebase sowohl **harte Funktions-Invarianten
 ```bash
 # 1) ~20s LIVE-SAFE (stoppt keinen laufenden Server):
 #    Repo-Guards, 10 Source-Canaries, 13 CPU-Tests, Config-/Flag-Kompatibilität
-python3 fork/regression-suite/run_regression.py --tier fast --build-dir <build> --bin-dir <bin>
+python3 fork/tests/regression-suite/run_regression.py --tier fast --build-dir <build> --bin-dir <bin>
 
 # 2) ~60s CUDA-Parity & Microbenches (#970, #1241, #1141, #1239, #1227):
-python3 fork/regression-suite/run_regression.py --tier gpu-parity --build-dir <build>
+python3 fork/tests/regression-suite/run_regression.py --tier gpu-parity --build-dir <build>
 
 # 3) ~10-12 Min. SCHNELLDURCHLAUF (End-to-End über serve.server, alle 4 Modelle):
 #    Split/Peer, Parallel-Sessions (3x/2x), KV-Prefix-Reuse, MiB-Reserven,
 #    Linux /proc CPU-Pinning + Prefill/Solo/Parallel-Stichprobe gegen Referenzwerte
-python3 fork/regression-suite/run_regression.py --tier live-smoke --build-dir <build> --bin-dir <bin>
+python3 fork/tests/regression-suite/run_regression.py --tier live-smoke --build-dir <build> --bin-dir <bin>
 
 # 4) ~20-25 Min. LÄNGERER BENCHMARK-MODE (reproduzierbare basalt-bench Fixtures):
 #    gpu-parity + basalt-bench (conv/struct/prose + pp16384, --seed 42)
 #    gegen ms/win & tok/s Baselines + automatische draft.log OS-Spike-Kontrolle
-python3 fork/regression-suite/run_regression.py --tier bench --build-dir <build> --bin-dir <bin>
+python3 fork/tests/regression-suite/run_regression.py --tier bench --build-dir <build> --bin-dir <bin>
 
 # 5) ~35 Min. FULL RELEASE GATE (alles zusammen inkl. ERNIE 115K+, Hy4 Peer, e-cores Pinning):
-python3 fork/regression-suite/run_regression.py --tier live-full --build-dir <build> --bin-dir <bin>
+python3 fork/tests/regression-suite/run_regression.py --tier live-full --build-dir <build> --bin-dir <bin>
 ```
 
 ### Gezielte Filter & fertiges Docker-Image
 ```bash
 # Nur bestimmte Modelle nach gezieltem Rebase prüfen:
-python3 fork/regression-suite/run_regression.py --tier live-smoke --only ernie55,hy4
+python3 fork/tests/regression-suite/run_regression.py --tier live-smoke --only ernie55,hy4
 
 # Gegen ein fertiges Docker-Image (z. B. neues Release-Image) laufen lassen:
-python3 fork/regression-suite/run_regression.py --tier bench --target-image basalt-test:main-split-r12
+python3 fork/tests/regression-suite/run_regression.py --tier bench --target-image basalt-test:main-split-r12
 ```
 
 ## Auswertung & Reports
 - **`PASS`:** Alle Invarianten erfüllt und Durchsatz/Latenz innerhalb `warn_min`/`warn_max`.
 - **`WARN`:** Funktional OK, Messwert leicht unter `warn_min` (oder `>5` OS-Spikes im `draft.log` beim Benchmark-Lauf).
 - **`FAIL`:** Harte Funktions-Regression (z. B. ERNIE auf 1 Slot beschnitten, CPU-Pinning verloren, `pool_workers != 15`, OOM/Crash, fehlender Prefix-Reuse) oder Performance unter `fail_min`/`fail_max` → Exit-Code `1`.
-- Reports werden automatisch in `fork/regression-suite/reports/` (gitignored) als JSON + Markdown abgelegt.
+- Reports werden automatisch in `fork/tests/regression-suite/reports/` (gitignored) als JSON + Markdown abgelegt.

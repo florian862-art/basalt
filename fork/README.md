@@ -28,7 +28,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWERROR=ON -DCMAKE_CUDA_ARCH
 cmake --build build
 
 # Schneller Live-Safe-Check (~20s):
-python3 fork/regression-suite/run_regression.py --tier fast --build-dir build --bin-dir build
+python3 fork/tests/regression-suite/run_regression.py --tier fast --build-dir build --bin-dir build
 ```
 
 ---
@@ -125,7 +125,7 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
 | **DeepSeek-V4.1-Flash** (`UD-IQ2_XXS`) | [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) (`r5a-000250`, `sushi-dsv41-loop-v1`) | `"loop-passes": 2`, `"loop-cd-omega": 0.25`, `"loop-cd-decay-start": 6000`, `"loop-cd-decay-end": 12000`, `"loop-cd-min-omega": 0.0`, `"loop-cd-answer-omega": 0.0`, `"draft-experts": 64`, `"temperature": 0.7`, `"top-p": 0.95`, `"top-k": 64`, `"min-p": 0.05` |
 | **Qwen3.8-Flash-Next** (`NVFP4-DQ6_K`) | [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) (`merged_v31`, Basis [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), `alesha-v3`) | `"max-context": 262144` *(wichtig für ausreichend Elastic-KV-Pool bei langen `<think>`-Ketten)*, `"loop-passes": 2`, `"loop-cd-omega": 0.25`, `"loop-cd-decay-start": 6000`, `"loop-cd-decay-end": 12000`, `"loop-cd-min-omega": 0.0`, `"loop-cd-answer-omega": 0.0` |
 
-*Hinweis für lange Denkprozesse:* Für beide Looped-Modelle empfehlen sich im Produktivbetrieb zusätzlich `"thinking-max-codeblocks": 8`, `"thinking-repeat-chars": 140` und `"answer-room": "auto"`. Die komplette CLI-Flag-Referenz, kopierbare Startbefehle und alle 80/80-LCB-v6-Ergebnisse stehen in **[`LOOP-ADAPTERS.md`](LOOP-ADAPTERS.md)**.
+*Hinweis für lange Denkprozesse:* Für beide Looped-Modelle empfehlen sich im Produktivbetrieb zusätzlich `"thinking-max-codeblocks": 8`, `"thinking-repeat-chars": 140` und `"answer-room": "auto"`. Die komplette CLI-Flag-Referenz, kopierbare Startbefehle und alle 80/80-LCB-v6-Ergebnisse stehen in **[`documentation/LOOP-ADAPTERS.md`](documentation/LOOP-ADAPTERS.md)**.
 
 ### 5. Erprobte Referenz-Konfigurationen (`basalt_config.json`)
 
@@ -253,10 +253,15 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
 
 ---
 
-### 6. Weiterführende Dateien
-- **[`LOOP-ADAPTERS.md`](LOOP-ADAPTERS.md):** Komplette Loop-Adapter-Dokumentation (Quellen & MIT-Lizenzen, CLI-Referenz & Startbefehle, 80/80 LiveCodeBench-v6-Auswertung inkl. Laufzeit pro Schwierigkeitsstufe & Qualitäts-Ranking).
-- **[`intelligence-bench/README.md`](intelligence-bench/README.md):** Reproduzierbarer LiveCodeBench-v6-Intelligenztest (`lcb_eval.py`, `build_report.py`, `overnight20`/`smoke4`/`fast4`) inkl. vollständiger 80/80-Referenzergebnisse & Engine-Logs unter [`intelligence-bench/reference-2026-12-05-r15/`](intelligence-bench/reference-2026-12-05-r15/).
-- **[`PERFORMANCE.md`](PERFORMANCE.md):** Komplette Performance-Referenzkarte (Stock + Looped `r15`, 80/80 LiveCodeBench-v6-Overnight-Vergleich, Arrow-Lake-ABBA-Studien `#1218` & `#1236`, Long-Context- und Hybrid-Pack-Messwerte).
-- **[`MODELS-AND-EVALS.md`](MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen inkl. `DeepSeek UD-Q2_K_XL + Q5_K` und Quant-Vergleiche.
-- **[`LOOP-HALLUCINATION-ANALYSIS.md`](LOOP-HALLUCINATION-ANALYSIS.md):** Vollständige Postmortem- & Bisektions-Analyse zu Looped-DeepSeek-Halluzinationen und Draft-Acceptance-Einbrüchen (inkl. PR #1332/#1333, Stufen 0–4, Tail-Masse-Beweis und Diagnose-Playbook).
-- **[`regression-suite/README.md`](regression-suite/README.md):** Automatisierte 5-stufige Regressions- & Benchmark-Suite gegen feste Hardware-Baselines.
+### 6. Ordnerstruktur & weiterführende Dateien
+
+#### [`documentation/`](documentation/)
+- **[`documentation/LOOP-ADAPTERS.md`](documentation/LOOP-ADAPTERS.md):** Komplette Loop-Adapter-Dokumentation (Quellen & MIT-Lizenzen, CLI-Referenz & Startbefehle, 80/80 LiveCodeBench-v6-Auswertung inkl. Laufzeit pro Schwierigkeitsstufe & Qualitäts-Ranking).
+- **[`documentation/PERFORMANCE.md`](documentation/PERFORMANCE.md):** Komplette Performance-Referenzkarte (Stock + Looped `r15`, 80/80 LiveCodeBench-v6-Overnight-Vergleich, Arrow-Lake-ABBA-Studien `#1218` & `#1236`, Long-Context- und Hybrid-Pack-Messwerte).
+- **[`documentation/MODELS-AND-EVALS.md`](documentation/MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen inkl. `DeepSeek UD-Q2_K_XL + Q5_K` und Quant-Vergleiche.
+- **[`documentation/LOOP-HALLUCINATION-ANALYSIS.md`](documentation/LOOP-HALLUCINATION-ANALYSIS.md):** Vollständige Postmortem- & Bisektions-Analyse zu Looped-DeepSeek-Halluzinationen und Draft-Acceptance-Einbrüchen (inkl. PR #1332/#1333, Stufen 0–4, Tail-Masse-Beweis und Diagnose-Playbook).
+
+#### [`tests/`](tests/README.md)
+- **[`tests/regression-suite/`](tests/regression-suite/README.md):** Automatisierte 5-stufige Regressions- & Benchmark-Suite gegen feste Hardware-Baselines.
+- **[`tests/intelligence-bench/`](tests/intelligence-bench/README.md):** Reproduzierbarer LiveCodeBench-v6-Intelligenztest (`lcb_eval.py`, `build_report.py`, `overnight20`/`smoke4`/`fast4`) für beliebige Modelle.
+- **[`tests/reference-results/looping-2026-12-05-r15/`](tests/reference-results/looping-2026-12-05-r15/REPORT.md):** Vollständige 80/80-Referenzergebnisse, Lösungen, Configs & Engine-Logs unseres Qwen3.8-vs.-DeepSeek-Nachtlaufs.

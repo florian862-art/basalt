@@ -1,6 +1,6 @@
 # Basalt Fork — Performance-Referenz (`feat/basalt-all-in-one`, Stand `r15` / 2026-12-05)
 
-Vollständige Zusammenstellung aller gemessenen Performance-Werte des konsolidierten Feature-Branches [`feat/basalt-all-in-one`](README.md) (Basis-Snapshot **`consolidated-2026-12-04-v2`**, Commit `b7a7fa2c`, erweitert um das DeepSeek-`r15`-Paket und die opt-in Recurrent Loop Adapters). Diese Werte dienen zugleich als Referenz-Baselines für die automatisierte Regressions-Suite unter [`regression-suite/`](regression-suite/README.md).
+Vollständige Zusammenstellung aller gemessenen Performance-Werte des konsolidierten Feature-Branches [`feat/basalt-all-in-one`](../README.md) (Basis-Snapshot **`consolidated-2026-12-04-v2`**, Commit `b7a7fa2c`, erweitert um das DeepSeek-`r15`-Paket und die opt-in Recurrent Loop Adapters). Diese Werte dienen zugleich als Referenz-Baselines für die automatisierte Regressions-Suite unter [`../tests/regression-suite/`](../tests/regression-suite/README.md).
 
 ---
 
@@ -132,4 +132,4 @@ Saubere Idle-CPU-ABBA-Messungen auf dem Core Ultra 7 270K Plus (`8P+16E`, 36 MiB
 - **AVX2 Multi-Token K-Quant CPU-Kernel (`kq_avx2_test`, bit-exakt `memcmp == 0`, ersetzt nach Post-Qwen4 durch Upstream `#955`):**
   - `Q6_K`: **1,05×–1,81×** · `Q5_K`: **1,36×–1,71×** · `Q4_K`: **1,17×–1,24×** (L2-Microbench).
 - **Vision AVX2 GEMM (`#1116`):** `vision_gemm_cpu_test: PASS`, eliminiert Register-Spills via Cache-Blocking.
-- **Automatische Überwachung:** Alle oben genannten Durchsatz-, Latenz-, Parity- und Pinning-Werte sind als `PASS` / `WARN` / `FAIL`-Schwellwerte hinterlegt in [`regression-suite/baselines_270k_2x5070ti.json`](regression-suite/baselines_270k_2x5070ti.json) und werden nach jedem Rebase über [`regression-suite/run_regression.py`](regression-suite/run_regression.py) geprüft (`--tier fast`, `gpu-parity`, `live-smoke`, `bench`, `live-full`).
+- **Automatische Überwachung:** Alle oben genannten Durchsatz-, Latenz-, Parity- und Pinning-Werte sind als `PASS` / `WARN` / `FAIL`-Schwellwerte hinterlegt in [`../tests/regression-suite/baselines_270k_2x5070ti.json`](../tests/regression-suite/baselines_270k_2x5070ti.json) und werden nach jedem Rebase über [`../tests/regression-suite/run_regression.py`](../tests/regression-suite/run_regression.py) geprüft (`--tier fast`, `gpu-parity`, `live-smoke`, `bench`, `live-full`).

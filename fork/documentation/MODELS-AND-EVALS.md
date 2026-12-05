@@ -2,7 +2,7 @@
 
 Übersicht über alle auf Hugging Face unter **[`florian862-art`](https://huggingface.co/florian862-art)** veröffentlichten `.basalt`-Community-Packs, die zugehörigen KLD-/Layer-Sensitivity-Evaluierungen sowie die bewerteten Referenz- und Work-in-Progress-Varianten.
 
-*(Leistungs- und Durchsatz-Referenzwerte auf 2× RTX 5070 Ti + 270K Plus stehen in [`PERFORMANCE.md`](PERFORMANCE.md); die Code-Basis und PRs in [`README.md`](README.md).)*
+*(Leistungs- und Durchsatz-Referenzwerte auf 2× RTX 5070 Ti + 270K Plus stehen in [`PERFORMANCE.md`](PERFORMANCE.md); die Code-Basis und PRs in [`../README.md`](../README.md).)*
 
 ---
 

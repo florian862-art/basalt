@@ -13,7 +13,7 @@ Reproduzierbarer Coding- & Reasoning-Intelligenztest gegen beliebige laufende Ba
 | [`sets/overnight20.txt`](sets/overnight20.txt) | Stratifiziertes **20-Aufgaben-Referenzset** (`4` Ultra-Hard, `6` Hard, `6` Medium, `4` Easy — AtCoder & LeetCode) |
 | [`sets/smoke4.txt`](sets/smoke4.txt) | `4` Ultra-Hard-Aufgaben für schnelle Qualitäts-Stichproben (~20–30 min) |
 | [`sets/fast4.txt`](sets/fast4.txt) | `4` Easy-Aufgaben für Smoke-Checks (~30 s) |
-| [`reference-2026-12-05-r15/`](reference-2026-12-05-r15/) | Vollständige Referenz-Ergebnisse (`REPORT.md`, alle 4×20 `results.jsonl` inkl. generiertem Code, `summary.json`, `cfg_*.json`, Engine-Logs `log_*.txt` & `overnight_master.txt`) |
+| [`../reference-results/looping-2026-12-05-r15/`](../reference-results/looping-2026-12-05-r15/) | Vollständige Referenz-Ergebnisse (`REPORT.md`, alle 4×20 `results.jsonl` inkl. generiertem Code, `summary.json`, `cfg_*.json`, Engine-Logs `log_*.txt` & `overnight_master.txt`) |
 
 ---
 
@@ -21,7 +21,7 @@ Reproduzierbarer Coding- & Reasoning-Intelligenztest gegen beliebige laufende Ba
 
 ### Schritt 1: LiveCodeBench-v6-Datensatz einmalig herunterladen (`~129 MB`, git-ignoriert)
 ```bash
-curl -L -o fork/intelligence-bench/test6.jsonl \
+curl -L -o fork/tests/intelligence-bench/test6.jsonl \
   "https://huggingface.co/datasets/livecodebench/code_generation_lite/resolve/main/test6.jsonl"
 ```
 
@@ -34,24 +34,24 @@ curl -L -o fork/intelligence-bench/test6.jsonl \
 
 ```bash
 # Beispiel 1: Neues DeepSeek-Pack (z. B. UD-Q2_K_XL Looped) auf allen 20 Aufgaben testen
-python3 fork/intelligence-bench/lcb_eval.py \
+python3 fork/tests/intelligence-bench/lcb_eval.py \
   --server http://127.0.0.1:8005 \
   --model DeepSeek-V4.1-Flash-1017-Looped \
-  --problems fork/intelligence-bench/test6.jsonl \
-  --ids fork/intelligence-bench/sets/overnight20.txt \
+  --problems fork/tests/intelligence-bench/test6.jsonl \
+  --ids fork/tests/intelligence-bench/sets/overnight20.txt \
   --arm dsv41_q2kxl_looped \
-  --out fork/intelligence-bench/runs/out_dsv41_q2kxl_looped \
+  --out fork/tests/intelligence-bench/runs/out_dsv41_q2kxl_looped \
   --max-tokens 49152 --reasoning-effort high \
   --temperature 0.7 --top-p 0.95 --top-k 64 --min-p 0.05 --seed -1
 
 # Beispiel 2: Schnelle Ultra-Hard-Stichprobe (4 Aufgaben) auf Hy4-flash oder ERNIE-5.5
-python3 fork/intelligence-bench/lcb_eval.py \
+python3 fork/tests/intelligence-bench/lcb_eval.py \
   --server http://127.0.0.1:8005 \
   --model ernie-5.5-flash-preview-mxfp4 \
-  --problems fork/intelligence-bench/test6.jsonl \
-  --ids fork/intelligence-bench/sets/smoke4.txt \
+  --problems fork/tests/intelligence-bench/test6.jsonl \
+  --ids fork/tests/intelligence-bench/sets/smoke4.txt \
   --arm ernie55_smoke4 \
-  --out fork/intelligence-bench/runs/out_ernie55_smoke4 \
+  --out fork/tests/intelligence-bench/runs/out_ernie55_smoke4 \
   --max-tokens 49152 --reasoning-effort high --seed -1
 ```
 
@@ -59,19 +59,19 @@ python3 fork/intelligence-bench/lcb_eval.py \
 
 ### Schritt 3: Direkt mit dem Referenz-Nachtlauf vergleichen
 ```bash
-python3 fork/intelligence-bench/build_report.py \
-  --arm dsv41_looped=fork/intelligence-bench/reference-2026-12-05-r15/out_dsv41_looped \
-  --arm qwen38_looped=fork/intelligence-bench/reference-2026-12-05-r15/out_qwen38_looped \
-  --arm dsv41_q2kxl_looped=fork/intelligence-bench/runs/out_dsv41_q2kxl_looped \
-  --log dsv41_looped=fork/intelligence-bench/reference-2026-12-05-r15/log_dsv41_looped.txt \
-  --out fork/intelligence-bench/runs/vergleich.md
+python3 fork/tests/intelligence-bench/build_report.py \
+  --arm dsv41_looped=fork/tests/reference-results/looping-2026-12-05-r15/out_dsv41_looped \
+  --arm qwen38_looped=fork/tests/reference-results/looping-2026-12-05-r15/out_qwen38_looped \
+  --arm dsv41_q2kxl_looped=fork/tests/intelligence-bench/runs/out_dsv41_q2kxl_looped \
+  --log dsv41_looped=fork/tests/reference-results/looping-2026-12-05-r15/log_dsv41_looped.txt \
+  --out fork/tests/intelligence-bench/runs/vergleich.md
 ```
 
 ---
 
 ## 3. Referenz-Ergebnisse (`2026-12-05`, `basalt-test:main-split-r15`)
 
-Vollständiger Bericht inkl. Aufgaben-Matrix, Laufzeit pro Schwierigkeitsstufe und 4-Wege-Qualitätsranking: **[`reference-2026-12-05-r15/REPORT.md`](reference-2026-12-05-r15/REPORT.md)**
+Vollständiger Bericht inkl. Aufgaben-Matrix, Laufzeit pro Schwierigkeitsstufe und 4-Wege-Qualitätsranking: **[`../reference-results/looping-2026-12-05-r15/REPORT.md`](../reference-results/looping-2026-12-05-r15/REPORT.md)**
 
 | Arm | Effektiv gelöst† (20) | Hard + UH† (10) | 48K Caps | Ø Tokens | Decode (gew.) | Gesamt-Wall |
 |---|---:|---:|---:|---:|---:|---:|

@@ -3,13 +3,13 @@
 
 Examples:
   # Summarize the bundled 2026-12-05 r15 reference run:
-  python3 fork/intelligence-bench/build_report.py
+  python3 fork/tests/intelligence-bench/build_report.py
 
   # Compare a new model run against the bundled reference arms:
-  python3 fork/intelligence-bench/build_report.py \
-      --arm dsv41_looped=fork/intelligence-bench/reference-2026-12-05-r15/out_dsv41_looped \
-      --arm hy4_quality=fork/intelligence-bench/runs/hy4_quality \
-      --out fork/intelligence-bench/runs/compare_report.md
+  python3 fork/tests/intelligence-bench/build_report.py \
+      --arm dsv41_looped=fork/tests/reference-results/looping-2026-12-05-r15/out_dsv41_looped \
+      --arm hy4_quality=fork/tests/intelligence-bench/runs/hy4_quality \
+      --out fork/tests/intelligence-bench/runs/compare_report.md
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_REF = HERE / "reference-2026-12-05-r15"
+DEFAULT_REF = HERE.parent / "reference-results" / "looping-2026-12-05-r15"
 DEFAULT_IDS = HERE / "sets" / "overnight20.txt"
 
 TIERS = {

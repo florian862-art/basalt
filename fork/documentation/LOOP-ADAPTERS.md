@@ -1,6 +1,6 @@
 # Recurrent Loop Adapters in Basalt (`qwen4exp` & `deepseek41`)
 
-Vollständige Dokumentation, Konfiguration, CLI-Referenz und Benchmark-Ergebnisse für die **opt-in Recurrent Loop Adapters** im Branch [`feat/basalt-all-in-one`](README.md).
+Vollständige Dokumentation, Konfiguration, CLI-Referenz und Benchmark-Ergebnisse für die **opt-in Recurrent Loop Adapters** im Branch [`feat/basalt-all-in-one`](../README.md).
 
 > **Grundprinzip:** Sämtlicher Loop-Code ist **100 % opt-in**. Ohne `--loop-adapter` (CLI) bzw. `"loop-adapter"` (`basalt_config.json`) verhalten sich alle 9 Modelle bit- und laufzeitidentisch zu Stock (`0` Overhead).
 

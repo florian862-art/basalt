@@ -58,9 +58,10 @@ USE_COLOR = sys.stdout.isatty()
 def _detect_default_src() -> Path:
     if os.environ.get("BASALT_SRC_DIR"):
         return Path(os.environ["BASALT_SRC_DIR"])
-    # Running directly from <repo>/fork/regression-suite/
-    if len(SUITE_DIR.parents) >= 2 and (SUITE_DIR.parents[1] / "CMakeLists.txt").exists():
-        return SUITE_DIR.parents[1]
+    # Running directly from <repo>/fork/tests/regression-suite/
+    for parent in SUITE_DIR.parents:
+        if (parent / "CMakeLists.txt").exists():
+            return parent
     candidate = Path.home() / "ai-stack/basalt-test/src/basalt-all-in-one"
     if candidate.exists():
         return candidate
