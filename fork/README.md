@@ -19,6 +19,11 @@ Alle fork-spezifischen Dokumente und die Regressions-Suite liegen bewusst isolie
 | **[`consolidated-2026-12-04-v2`](https://github.com/florian862-art/basalt/tree/consolidated-2026-12-04-v2)** | `b7a7fa2c` | `v1` + 4 verifizierte Community-PRs (`#1218`, `#970`, `#1116`, `#1238`), loop-frei | Unveränderlicher `v2`-Rollback-Anker |
 | **[`consolidated-2026-12-04`](https://github.com/florian862-art/basalt/tree/consolidated-2026-12-04)** | `7a812e17` | Stabile Basis `8d8bb789` + erste 7 eigene PRs + `core-reclaim` + AVX2 K-Quants | Unveränderlicher `v1`-Rollback-Anker |
 
+> **Highlights von `consolidated-2026-12-05-r15`:**
+> - **Qualität (`80/80` LiveCodeBench v6):** `DeepSeek-V4.1 Looped` **`20/20` (100 % bereinigt, `0` Caps, `−29 %` Tokens, `−11 %` schneller als Stock)** · `Qwen3.8 Looped` **`17/20` (`3/4` vs. `1/4` Ultra-Hard)** @ `108,5 t/s`.
+> - **DeepSeek `r15`-Speed (verlustfrei):** Looped-Decode **`39,3 → 57,4 t/s` (`+46 %`)** mit DSpark + `drawn_drafts` + `dexp=64`; 99K Looped-Prefill **`2.704,8 t/s` (`3.455 t/s` Peak, `+22,1 %`)** via `PeerShare` + `19*n→11*n` Aliasing (`−1,25 GiB/GPU`).
+> - **Upstream & Plattform-Reife:** **12 PRs** bereits in `jesdga95/basalt` gemergt (`#1140`, `#1142`, `#1225`, `#1227`, `#1239`, `#1241`, `#1332`, `#1333`, `#970`, `#1116`, `#1238`, `#955`); Teil-Spill-PCIe-Fix (`Paket 2`) + Opt-in `--split-peer-fetch N` für Home-Rig & HP Z4; vollständige Doku & 80/80-Referenzlogs unter `fork/documentation/` und `fork/tests/`.
+
 ```bash
 # Direkt-Checkout auf einer Workstation:
 git clone -b feat/basalt-all-in-one https://github.com/florian862-art/basalt.git basalt-all-in-one
