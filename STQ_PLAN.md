@@ -138,9 +138,11 @@ the PAIR1 weight is already the real fp16 value.
   `stq_decode_pair(cw, row)` (inline, exact), `stq_tile_codewords`, `stq_dequant_inner`, declarations for
   `stq_prep` (reuses `exl3_prep`), `stq_rows`, `stq_gu_rows`, `stq_down_rows`, and the AVX2/AVX-512 entry
   points in `exl3_detail`.
-- `src/kernels/cpu/exl3_cpu.cpp`: the scalar PAIR1 decoder, tile decode, rows, and the GU/down wrappers.
-- `src/kernels/cpu/exl3_avx2.cpp`: `stq_rows_avx2` (8 outputs at a time, F16C half-sum, same order).
-- `src/kernels/cpu/exl3_avx512.cpp`: `stq_rows_avx512` (16 outputs at a time).
+- `src/kernels/cpu/stq_pair_cpu.cpp` (new): the scalar PAIR1 decoder, tile decode, rows, and the GU/down wrappers.
+- `src/kernels/cpu/stq_pair_avx2.cpp` (new): `stq_rows_avx2` (8 outputs at a time, F16C half-sum, same order).
+- `src/kernels/cpu/stq_pair_avx512.cpp` (new): `stq_rows_avx512` (16 outputs at a time).
+- `src/kernels/cpu/exl3_avx2_tables.hpp`, `exl3_avx512_tables.hpp` (new): the state-table builders, shared with
+  the EXL3 rows (`make_tables(bytes, rate, den)`), so one builder serves both codebooks.
 - `src/kernels/cpu/native_expert.cpp`: `native_fmt` accepts PAIR1 (same geometry checks), `native_gu_rows` /
   `native_down_rows` dispatch to the PAIR1 wrappers.
 - `src/kernels/cpu/pool.cpp`: the raw/finish paths for PAIR1.
@@ -214,9 +216,12 @@ of the per-expert sizes.
 
 ## 7. ISA isolation
 
-- PAIR1 scalar code lives in `exl3_cpu.cpp` (baseline x86-64, no AVX).
-- `stq_rows_avx2` lives in `exl3_avx2.cpp` (`-mavx2 -mfma`), reached only behind `cpu_avx2_ok()`.
-- `stq_rows_avx512` lives in `exl3_avx512.cpp` (`-mavx512f/bw/vl/dq`), reached only behind `cpu_avx512_ok()`.
+- PAIR1 scalar code lives in `stq_pair_cpu.cpp` (baseline x86-64, no AVX).
+- `stq_rows_avx2` lives in `stq_pair_avx2.cpp` (`-mavx2 -mfma`), reached only behind `cpu_avx2_ok()`.
+- `stq_rows_avx512` lives in `stq_pair_avx512.cpp` (`-mavx512f/bw/vl/dq`), reached only behind `cpu_avx512_ok()`.
+- The AVX2 / AVX-512 state-table builders are shared with the EXL3 rows through `exl3_avx2_tables.hpp` and
+  `exl3_avx512_tables.hpp` (`make_tables(bytes, rate, den)` / `make_tables512(...)`), so EXL3 and PAIR1 use one
+  builder; `stq_pair_avx512` is in `check_isa_isolation.py`'s `AVX512_OBJECTS`.
 - No AVX-512 intrinsic in the baseline or AVX2 translation units; `tools/check_isa_isolation.py` must pass.
 
 ## 8. Test plan
