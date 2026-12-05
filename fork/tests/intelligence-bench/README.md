@@ -28,7 +28,7 @@ curl -L -o fork/tests/intelligence-bench/test6.jsonl \
 ### Schritt 2: Beliebiges laufendes Modell auf Basalt (`:8005`) evaluieren
 
 > **Wichtig für faire Vergleiche mit der Referenz (`r15`):**
-> - `--max-tokens 49152` (48K Denk-/Antwortfenster), `--reasoning-effort high`, `--seed -1` (unseeded → schaltet `drawn_drafts` frei)
+> - `--max-tokens 49152` (48K Denk-/Antwortfenster), `--effort high`, `--seed -1` (unseeded → schaltet `drawn_drafts` frei)
 > - Sampling passend zum Modell wählen (z. B. DeepSeek: `--temperature 0.7 --top-p 0.95 --top-k 64 --min-p 0.05`; Qwen3.8: `--temperature 1.0 --top-p 0.95 --top-k 20`)
 > - Bei aktivem API-Key auf `:8005` einfach `--api-key-file /pfad/zur/keydatei` mitgeben (oder `api_key.txt`, git-ignoriert).
 
@@ -41,7 +41,7 @@ python3 fork/tests/intelligence-bench/lcb_eval.py \
   --ids fork/tests/intelligence-bench/sets/overnight20.txt \
   --arm dsv41_q2kxl_looped \
   --out fork/tests/intelligence-bench/runs/out_dsv41_q2kxl_looped \
-  --max-tokens 49152 --reasoning-effort high \
+  --max-tokens 49152 --effort high \
   --temperature 0.7 --top-p 0.95 --top-k 64 --min-p 0.05 --seed -1
 
 # Beispiel 2: Schnelle Ultra-Hard-Stichprobe (4 Aufgaben) auf Hy4-flash oder ERNIE-5.5
@@ -52,7 +52,7 @@ python3 fork/tests/intelligence-bench/lcb_eval.py \
   --ids fork/tests/intelligence-bench/sets/smoke4.txt \
   --arm ernie55_smoke4 \
   --out fork/tests/intelligence-bench/runs/out_ernie55_smoke4 \
-  --max-tokens 49152 --reasoning-effort high --seed -1
+  --max-tokens 49152 --effort high --seed -1
 ```
 
 *(Der Runner ist **resumable**: bereits in `results.jsonl` abgeschlossene Aufgaben werden bei erneutem Aufruf automatisch übersprungen.)*
