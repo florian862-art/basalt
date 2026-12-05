@@ -14,7 +14,8 @@ Alle fork-spezifischen Dokumente und die Regressions-Suite liegen bewusst isolie
 
 | Tag / Ref | Commit | Inhalt | Zweck |
 |---|---|---|---|
-| **`feat/basalt-all-in-one`** | `HEAD` | `consolidated-2026-12-04-v2` + Loop-Adapters (`qwen4exp`/`deepseek41`) + DeepSeek `r15`-Paket (`drawn_drafts`, `PeerShare`, Aliasing, `--split-peer-fetch`) + `fork/`-Doku & Regressions-Suite | **Aktiver All-in-One-Hauptbranch (Daily Driver)** |
+| **`feat/basalt-all-in-one`** | `HEAD` | Aktiver Konsolidierungs-Branch (`r15` + Loop-Adapters + `fork/`-Doku, Tests & 80/80-Referenzen) | **Aktiver All-in-One-Hauptbranch (Daily Driver)** |
+| **[`consolidated-2026-12-05-r15`](https://github.com/florian862-art/basalt/tree/consolidated-2026-12-05-r15)** | Tag `r15` | `v2` + Loop-Adapters (`qwen4exp`/`deepseek41`) + DeepSeek `r15`-Paket (`drawn_drafts`, `PeerShare`, `19*n→11*n` Aliasing, `--split-peer-fetch`) + komplette Doku & 80/80-LCB-v6-Referenz | **Unveränderlicher `r15`-Rollback-Anker** |
 | **[`consolidated-2026-12-04-v2`](https://github.com/florian862-art/basalt/tree/consolidated-2026-12-04-v2)** | `b7a7fa2c` | `v1` + 4 verifizierte Community-PRs (`#1218`, `#970`, `#1116`, `#1238`), loop-frei | Unveränderlicher `v2`-Rollback-Anker |
 | **[`consolidated-2026-12-04`](https://github.com/florian862-art/basalt/tree/consolidated-2026-12-04)** | `7a812e17` | Stabile Basis `8d8bb789` + erste 7 eigene PRs + `core-reclaim` + AVX2 K-Quants | Unveränderlicher `v1`-Rollback-Anker |
 
