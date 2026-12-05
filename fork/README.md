@@ -259,6 +259,7 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
 fork/
 ├── README.md                                       # Hauptübersicht, PR-Status-Tabelle & Home-Rig-/HP-Z4-Referenzconfigs
 ├── documentation/
+│   ├── LOOP-ACTION-PLAN.md                         # Maßnahmenplan & Abschluss-Review (M1–M4, Paket 1–3, Phase A–B4)
 │   ├── LOOP-ADAPTERS.md                            # Loop-Adapter-Doku (CLI, Adapter-Quellen, MIT-Lizenzen, 80/80-Summary)
 │   ├── LOOP-HALLUCINATION-ANALYSIS.md              # Postmortem & Sampling-Playbook
 │   ├── MODELS-AND-EVALS.md                         # HF-Modellkarten, Hy4 & DeepSeek UD-Q2_K_XL KLD-Evaluierungen
@@ -272,6 +273,7 @@ fork/
 ```
 
 #### [`documentation/`](documentation/)
+- **[`documentation/LOOP-ACTION-PLAN.md`](documentation/LOOP-ACTION-PLAN.md):** Konsolidierter Maßnahmenplan & finales Abschluss-Review aller Meilensteine (`M1–M4`), Hardware-Pakete (`Paket 1–3`) und `r15`-Performance-Phasen (`A` & `B1–B4`) inkl. Begründung für verworfene/abgelöste Punkte.
 - **[`documentation/LOOP-ADAPTERS.md`](documentation/LOOP-ADAPTERS.md):** Komplette Loop-Adapter-Dokumentation (Quellen & MIT-Lizenzen, CLI-Referenz & Startbefehle, 80/80 LiveCodeBench-v6-Auswertung inkl. Laufzeit pro Schwierigkeitsstufe & Qualitäts-Ranking).
 - **[`documentation/PERFORMANCE.md`](documentation/PERFORMANCE.md):** Komplette Performance-Referenzkarte (Stock + Looped `r15`, 80/80 LiveCodeBench-v6-Overnight-Vergleich, Arrow-Lake-ABBA-Studien `#1218` & `#1236`, Long-Context- und Hybrid-Pack-Messwerte).
 - **[`documentation/MODELS-AND-EVALS.md`](documentation/MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen inkl. `DeepSeek UD-Q2_K_XL + Q5_K` und Quant-Vergleiche.

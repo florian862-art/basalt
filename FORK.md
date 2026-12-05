@@ -6,6 +6,7 @@
 fork/
 ├── README.md                                       # Hauptübersicht, PR-Status-Tabelle & Home-Rig-/HP-Z4-Referenzconfigs
 ├── documentation/
+│   ├── LOOP-ACTION-PLAN.md                         # Maßnahmenplan & Abschluss-Review (M1–M4, Paket 1–3, Phase A–B4)
 │   ├── LOOP-ADAPTERS.md                            # Loop-Adapter-Doku (CLI, Adapter-Quellen, MIT-Lizenzen, 80/80-Summary)
 │   ├── LOOP-HALLUCINATION-ANALYSIS.md              # Postmortem & Sampling-Playbook
 │   ├── MODELS-AND-EVALS.md                         # HF-Modellkarten, Hy4 & DeepSeek UD-Q2_K_XL KLD-Evaluierungen
@@ -20,6 +21,7 @@ fork/
 
 ## Direkt-Links
 * **Einstieg, PR-Status & Referenz-Configs (`basalt_config.json`):** [`fork/README.md`](fork/README.md)
+* **Maßnahmenplan & Abschluss-Review (`M1–M4`, `Paket 1–3`, `r15`):** [`fork/documentation/LOOP-ACTION-PLAN.md`](fork/documentation/LOOP-ACTION-PLAN.md)
 * **Recurrent Loop Adapters (CLI, Parameter & Benchmarks):** [`fork/documentation/LOOP-ADAPTERS.md`](fork/documentation/LOOP-ADAPTERS.md)
 * **Performance-Referenz (`r15`, Stock & Looped):** [`fork/documentation/PERFORMANCE.md`](fork/documentation/PERFORMANCE.md)
 * **Modellkarten & KLD-Evaluierungen (`Hy4`, `DeepSeek UD-Q2_K_XL`):** [`fork/documentation/MODELS-AND-EVALS.md`](fork/documentation/MODELS-AND-EVALS.md)
