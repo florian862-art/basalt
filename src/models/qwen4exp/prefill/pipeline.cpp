@@ -15,18 +15,39 @@ int64_t Prefill::hand_rows() const { return impl_->hand[0] != nullptr && impl_->
 
 bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
     Impl& m = *impl_;
-    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows) return true;
+    const bool need_anchor = basalt::kernels::loop_adapter().loaded();
+    if (m.hand[0] != nullptr && m.hand[1] != nullptr &&
+        (!need_anchor || (m.hand_anchor[0] != nullptr && m.hand_anchor[1] != nullptr)) &&
+        m.hand_rows >= rows)
+        return true;
     for (int b = 0; b < 2; ++b) {
         if (m.hand[b] != nullptr) cudaFreeHost(m.hand[b]);
         m.hand[b] = nullptr;
+        if (m.hand_anchor[b] != nullptr) cudaFreeHost(m.hand_anchor[b]);
+        m.hand_anchor[b] = nullptr;
     }
     m.hand_rows = 0;
-    for (int b = 0; b < 2; ++b)
+    for (int b = 0; b < 2; ++b) {
         if (core::host_alloc((void**) &m.hand[b], (size_t) rows * D * 4, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
+            for (int k = 0; k < 2; ++k) {
+                if (m.hand[k] != nullptr) { cudaFreeHost(m.hand[k]); m.hand[k] = nullptr; }
+                if (m.hand_anchor[k] != nullptr) { cudaFreeHost(m.hand_anchor[k]); m.hand_anchor[k] = nullptr; }
+            }
             err = "prefill: the layer split's hand-off buffers";
             return false;
         }
+        if (need_anchor &&
+            core::host_alloc((void**) &m.hand_anchor[b], (size_t) rows * D * 4, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            for (int k = 0; k < 2; ++k) {
+                if (m.hand[k] != nullptr) { cudaFreeHost(m.hand[k]); m.hand[k] = nullptr; }
+                if (m.hand_anchor[k] != nullptr) { cudaFreeHost(m.hand_anchor[k]); m.hand_anchor[k] = nullptr; }
+            }
+            err = "prefill: the layer split's loop anchor hand-off buffers";
+            return false;
+        }
+    }
     m.hand_rows = rows;
     return true;
 }

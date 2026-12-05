@@ -22,13 +22,17 @@ int Prefill::Run::Chunk::finish() {
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     if (owner.next_ != nullptr && owner.keep_last_ && owner.keep_here && owner.keep_here(p0 + T)) return 1;   // kept, and the run ends with it
     if (owner.next_ != nullptr) {
-        if (T > m.hand_rows || m.hand[owner.hand_buf_] == nullptr) {
+        const bool pass_anchor = loop_on && owner.loop_stage_ == basalt::kernels::LoopStage::Pass0;
+        if (T > m.hand_rows || m.hand[owner.hand_buf_] == nullptr ||
+            (pass_anchor && (m.hand_anchor[owner.hand_buf_] == nullptr || m.R_anchor == nullptr))) {
             err = "prefill: the layer split's hand-off buffers are too small for the chunk";
             return -1;
         }
         // The current hand-off slot was used two chunks ago.
         float* h = m.hand[owner.hand_buf_];
+        float* ha = pass_anchor ? m.hand_anchor[owner.hand_buf_] : nullptr;
         if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+            (pass_anchor && cudaMemcpyAsync(ha, m.R_anchor, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) ||
             cudaStreamSynchronize(m.cs) != cudaSuccess) {
             err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
@@ -39,6 +43,7 @@ int Prefill::Run::Chunk::finish() {
         if (owner.next_run_.valid() && !owner.next_run_.get()) { err = owner.next_err_; return -1; }
         owner.next_err_.clear();
         owner.next_->hand_in_ = h;
+        owner.next_->hand_anchor_in_ = ha;
         owner.next_->single_chunk_ = single_chunk;
         owner.next_run_ = std::async(std::launch::async, [&owner = owner, tokens = tokens, c0 = c0, T = T, p0 = p0] {
             return owner.next_->run_impl(tokens + c0, T, p0, owner.next_err_);

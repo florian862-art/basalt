@@ -40,6 +40,7 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
     next_ = next;
     if (layer_begin == 0) {   // the first stage reads its tokens, not rows a stage before it left
         hand_in_ = nullptr;
+        hand_anchor_in_ = nullptr;
         rows_in_place_ = false;
     }
 }

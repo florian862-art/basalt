@@ -24,6 +24,30 @@ bool Prefill::Run::Chunk::inputs() {
             return false;
         }
     }
+    if (loop_on && owner.loop_stage_ == basalt::kernels::LoopStage::Tail) {
+        // Tail receives R = output after core_end - 1 on pass 0 (either uploaded via hand_in_ on CUDA1 or kept in
+        // place on CUDA0). Seed R_anchor (when handed in), R_mprev, and (if LoopCD is active) R_m0 before pass 1.
+        if (owner.hand_in_ != nullptr) {
+            if (owner.hand_anchor_in_ == nullptr || m.R_anchor == nullptr ||
+                cudaMemcpyAsync(m.R_anchor, owner.hand_anchor_in_ + (size_t) c0 * D, (size_t) T * D * 4,
+                                cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                err = "prefill: the layer split's loop anchor upload failed";
+                return false;
+            }
+        }
+        if (m.R_mprev == nullptr ||
+            cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+            err = "prefill: the loop tail's m_prev seed failed";
+            return false;
+        }
+        if (basalt::kernels::loop_adapter().cd_omega != 0.0f) {
+            if (m.R_m0 == nullptr ||
+                cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                err = "prefill: the loop tail's m_0 seed failed";
+                return false;
+            }
+        }
+    }
     // the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
     // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
     bool batched = first_stage && m.tok_dev != nullptr;

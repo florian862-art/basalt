@@ -49,12 +49,14 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 }
 
 class DsparkDrafter;
+class DsLoopAdapter;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
 
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
+    DsModel();
     ~DsModel() override;
     /// The dense tensors (every one but the token embedding, read per token from the file), the context, the sessions and
     /// then the expert tier, sized from what they leave; every read queued in `reads`.
@@ -135,8 +137,8 @@ public:
     /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger
     /// expert slots (context_policy.hpp's choose_drafter_card); 0 without a split.
     int drafter_card() const { return cut_ > 0 ? drafter_card_ : 0; }
-    /// The sizes the prompt path's workspaces depend on.
-    prefillp::Dims prompt_dims() const;
+    /// The sizes the prompt path's workspaces depend on (`card` >= 0 omits head-card-only loop scratch on non-head cards).
+    prefillp::Dims prompt_dims(int card = -1) const;
     /// Device bytes of the compressed caches of a full context.
     uint64_t context_bytes() const;
     /// Device bytes of card `card`'s compressed caches of a full context (its kv-source layers only).
@@ -158,6 +160,14 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// True when --vision was enabled for this load (controls whether kVisionRoom is reserved beside VRAM homes).
+    bool vision_enabled() const { return tiers_.vision; }
+    /// Optional --homes-max-chunk cap (0 = default kHomeChunk/kMaxChunk).
+    int homes_max_chunk() const { return tiers_.homes_max_chunk; }
+    /// Opt-in recurrent-depth loop adapter (null when --loop-adapter was not given).
+    const DsLoopAdapter* loop_adapter() const { return loop_adapter_.get(); }
+    /// True when the loop adapter is loaded and active (run_passes >= 2 or control).
+    bool loop_active() const;
     /// Split-mode decode peer-fetch scratch slots opened on the idle partner GPU (0 = off, set via --split-peer-fetch N).
     int split_peer_fetch_slots() const { return tiers_.split_peer_fetch; }
     /// Device bytes reserved on each split card for the partner card's decode peer-fetch scratch and buffers.
@@ -205,6 +215,8 @@ private:
     int embd_fd_ = -1;
     int experts_fd_ = -1;
     std::unique_ptr<ngram::PleReader> engram_;
+    std::unique_ptr<DsLoopAdapter> loop_adapter_;
+    uint64_t loop_plan_bytes_ = 0;   ///< adapter weight + extra pass SWA ring bytes on head_card (for split_spec)
 };
 
 }  // namespace basalt::models::deepseek41

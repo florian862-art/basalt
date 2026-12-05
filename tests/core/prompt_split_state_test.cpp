@@ -157,7 +157,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
           })
         : DeviceCopy2D{};
     // ---- in: the range's state and its cells [0, a0)
-    CHECK(session_copy_state(ps, ss, g, lb, g.n_layers, 0, a0, copy_in, err, copy_in_2d) && in.wait(err));
+    CHECK(session_copy_state(ps, ss, g, lb, g.n_layers, 0, a0, copy_in, err, false, copy_in_2d) && in.wait(err));
     CHECK(get(ps.gdn_state, ps.gdn_alloc * gdn_row) ==
           get((const uint8_t*) ss.gdn_state + g0 * gdn_row, ps.gdn_alloc * gdn_row));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
@@ -181,7 +181,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     for (int64_t q = 0; q < g.n_qsa_layers(); ++q)
         for (const Arr& a : arrays(ss.qsa_states[q], g)) before.push_back(get_arr(a, a.bytes));
     const std::vector<uint8_t> gdn_before = get(ss.gdn_state, ss.gdn_alloc * gdn_row), ple_before = get(ss.ple_hist, z.ple);
-    CHECK(session_copy_state(ss, ps, g, lb, g.n_layers, a0, c1, copy_back, err, copy_back_2d) && back.wait(err));
+    CHECK(session_copy_state(ss, ps, g, lb, g.n_layers, a0, c1, copy_back, err, false, copy_back_2d) && back.wait(err));
     CHECK(get(ss.ple_hist, z.ple) == ple_before);   // the range does not reach layer 1: the PLE window stays
     std::vector<uint8_t> gdn_want = gdn_before;
     {
