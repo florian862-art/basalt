@@ -1836,7 +1836,11 @@ class Service:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
                                 think_stagnated = ""
-                                if parser.state == "reasoning" and (self.thinking_max_codeblocks or self.thinking_repeat_chars):
+                                if parser.state != "reasoning":
+                                    if think_fences or think_fence_carry or think_tail or think_check_n:
+                                        think_fences, think_fence_carry = 0, ""
+                                        think_tail, think_check_n = "", 0
+                                elif self.thinking_max_codeblocks or self.thinking_repeat_chars:
                                     if self.thinking_max_codeblocks and piece:
                                         scan = think_fence_carry + piece
                                         pos_f = 0
@@ -1851,9 +1855,9 @@ class Service:
                                         if (think_fences // 2) >= self.thinking_max_codeblocks and (think_fences % 2) == 0:
                                             think_stagnated = f"completed {think_fences // 2} code blocks"
                                     if self.thinking_repeat_chars and piece:
-                                        think_tail = (think_tail + piece)[-6000:]
-                                        think_check_n += 1
                                         L = self.thinking_repeat_chars
+                                        think_tail = (think_tail + piece)[-max(6000, 4 * L):]
+                                        think_check_n += 1
                                         if (think_check_n & 31) == 0 and len(think_tail) >= 3 * L:
                                             probe = think_tail[-L:]
                                             if probe.strip() and think_tail.count(probe) >= 3:
@@ -1862,6 +1866,8 @@ class Service:
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
                                     loop_reason = think_stagnated or f"repeated one token {run_n} times"
+                                    think_fences, think_fence_carry = 0, ""
+                                    think_tail, think_check_n = "", 0
                                     break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
