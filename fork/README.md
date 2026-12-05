@@ -127,7 +127,9 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
 
 *Hinweis für lange Denkprozesse:* Für beide Looped-Modelle empfehlen sich im Produktivbetrieb zusätzlich `"thinking-max-codeblocks": 8`, `"thinking-repeat-chars": 140` und `"answer-room": "auto"`. Die komplette CLI-Flag-Referenz, kopierbare Startbefehle und alle 80/80-LCB-v6-Ergebnisse stehen in **[`LOOP-ADAPTERS.md`](LOOP-ADAPTERS.md)**.
 
-### 5. Erprobte Referenz-`basalt_config.json` *(Home-Rig: 2× RTX 5070 Ti 16 GB, 270K Plus, 183 GiB RAM)*
+### 5. Erprobte Referenz-Konfigurationen (`basalt_config.json`)
+
+#### 5.1 Home-Rig *(2× RTX 5070 Ti 16 GB = 32 GiB VRAM, Core Ultra 7 270K Plus, 183 GiB Dual-Channel DDR5)*
 
 ```json
 {
@@ -201,7 +203,53 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
   }
 }
 ```
-*(Hinweis: Bei `UD-Q2_K_XL` auf 16-GB-Karten ebenfalls ohne `--homes-max-chunk` fahren; auf Multi-Channel-Servern / schmalem PCIe `"split-peer-fetch": 2` aktivieren.)*
+*(Hinweis Home-Rig: Auf 16-GB-Karten `UD-Q2_K_XL` ebenfalls ohne `--homes-max-chunk` im `r15`-Default fahren.)*
+
+#### 5.2 HP Z4 Workstation *(2× RTX PRO 4500 Blackwell 32 GB = 64 GiB VRAM, Xeon W, 128 GiB Quad-Channel DDR5)*
+
+**Wichtigste Unterschiede gegenüber dem Home-Rig (`16 GB / 183 GB Dual-Channel` → `32 GB / 128 GB Quad-Channel`):**
+
+| Parameter | Home-Rig *(2× 16 GB, 183 GB 2-Ch)* | HP Z4 *(2× 32 GB, 128 GB 4-Ch)* | Warum? |
+|---|---|---|---|
+| **DeepSeek-Pack** | `UD-IQ2_XXS` (`146,1 GiB`) | **`UD-Q2_K_XL + Q5_K`** (`178 GiB`) oder `UD-IQ2_XXS` | `64 GiB` VRAM + `~115 GiB` RAM tragen `UD-Q2_K_XL` (PPL `2,738 ≈ BF16`) mit minimalem Spill dank Paket 2 (`P2.1`) |
+| **`homes-max-chunk`** | `0` *(aus — 16 GB bleibt im Copies-Mode)* | **`4096`** *(oder `2048` bei `UD-Q2_K_XL`)* | Auf 32-GB-Homes-Karten gibt ein Chunk-Cap `~1,5–3,7 GiB` extra VRAM für residente Experten-Homes frei (`L24–35` 2:1 gewichtet via `P2.2`) |
+| **`split-peer-fetch`** | `0` *(Dual-Channel DDR5 bereits satt)* | **`2`** *(Empfehlung, ggf. `4` prüfen)* | Quad-Channel Workstation-RAM hat freie Bandbreite für den zweiten PCIe-Link im Solo-Decode |
+| **`draft-experts`** | `64` *(Max auf 16 GB)* | **`64`** *(optional **`96`** testen — `6,29 GiB` passt auf 32 GB!)* | Auf 32-GB-Karten kein KV-Engpass bei `96` Drafter-Experten |
+| **`vision` (DeepSeek)** | `"dynamic"` | **`"off"`** *(wenn nur Text/Code)* | Spart dank Paket 2 (`P2.3`) weitere **`1,5 GiB` `kVisionRoom`** auf Card 0 für VRAM-Homes |
+| **`ram-reserve-mib`** | `6144` / `8192` | **`4096`** *(DeepSeek/ERNIE)* | Maximiert pinnbares RAM auf `128 GiB` Host |
+| **`pool-workers`** | fest `15` *(Arrow-Lake-Hybrid-Schutz)* | **`auto`** *(bzw. physische Kerne − 1)* | Homogene Xeon-W-P-Kerne ohne E-Core-Straggler |
+
+**Host-Kernel-Checkliste für 128 GiB HP Z4 (Linux — Pflicht vor ersten Großmodell-Läufen):**
+1. `kdump-tools` entfernen (`sudo apt purge kdump-tools && sudo update-grub`) → gewinnt `~2–4 GiB` physisches RAM.
+2. Bei Linux-7.0-Kernel **`kho=off cma=0`** in `/etc/default/grub` setzen (`/proc/meminfo` → `CmaFree: 0 kB`) → verhindert Verlust von `~12–20 GiB` unpinnbarem RAM und drückt `UD-Q2_K_XL` nahe `0 %` Spill.
+
+**Empfohlener DeepSeek-Looped- & Engine-Block für die HP Z4 (`basalt_config.json`):**
+```json
+{
+  "model": "/models/DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.basalt",
+  "alias": "DeepSeek-V4.1-Flash-1017-Looped",
+  "gpu": "1,0", "gpu-mode": "split", "max-context": 262144, "kv": "fp8", "vision": "off",
+  "fit-max-tokens": true, "max-running": 2, "spec": 8,
+  "draft-experts": 64, "homes-max-chunk": 4096, "split-peer-fetch": 2,
+  "vram-reserve-mib": 256, "ram-reserve-mib": 4096,
+  "conversation-cache-mib": 1024, "conversation-cache-slots": 4, "conversation-cache-min-free-mib": 6144,
+  "conversation-cache-dir": "/data/.cache/basalt/deepseek41-looped/conversations",
+  "loop-adapter": "/models/adapters/Looped-DeepSeek-V4.1-Flash/r5a-000250",
+  "loop-passes": 2, "loop-cd-omega": 0.25, "loop-cd-decay-start": 6000, "loop-cd-decay-end": 12000,
+  "loop-cd-min-omega": 0.0, "loop-cd-answer-omega": 0.0,
+  "thinking-max-codeblocks": 8, "thinking-repeat-chars": 140, "answer-room": "auto",
+  "temperature": 0.7, "top-p": 0.95, "top-k": 64, "min-p": 0.05
+}
+```
+```json
+"engine": {
+  "pool-affinity": "auto",
+  "peer-reserve-mib": 420,
+  "ram-reserve-mib": 4096,
+  "conversation-cache-disk-mib": 16384
+}
+```
+*(Für **Qwen3.8 Stock/Looped** passen auf `2× 32 GiB` fast alle Experten direkt ins VRAM → `"gpu": "0,1", "gpu-mode": "peer", "resident-experts": true, "max-context": 262144` mit enorm hoher Hitrate; für **Hy4-flash** läuft auf der Z4 sowohl `25L-Q5_K/16L-Q4_K-Q5_K` als auch `25L-Q6_K/16L-NVFP4` komplett spill-frei.)*
 
 ---
 
