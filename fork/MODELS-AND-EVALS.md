@@ -62,13 +62,15 @@ Allein das Upgrade dieser 25 Layer schließt **~74 % der KLD-Lücke** zwischen o
 - **`Qwen3.8-FN-NVFP4-DQ6_K.basalt`** (`123 GiB`, Format v2 inkl. self-distilltem MTP): **Empfohlener Daily Driver** für `parallel: 3` Peer-Betrieb.
 - **Vergleich gegen `NVFP4-DQ8`:** `DQ8` ist im Decode spürbar langsamer (`−5 %` bis `−9 %` in Prose/Conv/Struct wegen größerer Dense-Projektionen) ohne relevanten Qualitätsgewinn → `DQ6_K` bleibt das globale Optimum.
 
-### 3.2 DeepSeek-V4.1-Flash-1017 (Referenzpacks & lokaler Hybrid-Kandidat `S2`)
+### 3.2 DeepSeek-V4.1-Flash-1017 (Referenzpacks & `1A: UD-Q2_K_XL + Q5_K`)
 
-| Pack | Experten (RAM) | 100-ch Mean KLD ↓ | p99 KLD ↓ | Top-1 ↑ | Einordnung / Status |
-|---|---:|---:|---:|---:|---|
-| Stock `UD-IQ1_M` (`jesdga`) | ~`124 GiB` | `0.2779` | `2.86` | `83.88 %` | Baseline |
-| **`UD-IQ2_XXS`** (`jesdga` / Unsloth) | `146,1 GiB` | `0.2408` | `2.53` | `85.15 %` | ✅ Aktiv im Live-Einsatz (`max-running: 3`, Split) |
-| **Kandidat `Hybrid-S2`** *(WIP, lokal im Aufbau)* | `161,2 GiB` | *Prognose `~0.168–0.182`* | *~`1.85–2.00`* | *~`87.3–87.9 %`* | 🧪 **In Evaluierung:** `0× IQ1_S`, `MXFP4`-Down-Proj im Loop-Core (`L24–34`), `Q8_0` Shared Experts (`L27–39`) — speziell auch für 2-Pass-Looped-Betrieb (`feat/loop-adapters`) |
+| Pack | Experten (RAM / Spill) | **PPL ↓** *(Base `2,7314`)* | 100-ch Mean KLD ↓ | p99 KLD ↓ | Same Top-1 ↑ | Einordnung / Status |
+|---|---:|---:|---:|---:|---:|---|
+| Stock `UD-IQ1_M` (`jesdga`) | ~`124 GiB` | — | `0.2779` | `2.86` | `83.88 %` | Baseline |
+| `Maya-S` *(verworfen)* | `157,4 GiB` | `3.1795` | `0.2657` | `2.97` | `84.38 %` | ❌ verworfen |
+| **`UD-IQ2_XXS`** (`jesdga` / Unsloth, `266 GiB` Disk) | `146,1 GiB` *(0 % Spill)* | `3.1074` | `0.2408` | `2.53` | `85.15 %` | ✅ **Home-Rig Daily Driver** (`max-running: 2–3`, entspannter ~37 GiB RAM-Puffer, `57–71 t/s`, `20/20` LCB v6 Looped) |
+| `Hybrid-S2` *(verworfen)* | `161,1 GiB` | `3.0416` | `0.2149` | `2.35` | `86.03 %` | ❌ verworfen (klar geschlagen von `UD-Q2_K_XL`) |
+| **`1A: UD-Q2_K_XL + Q5_K-Engram`** (`320,7 GiB` Disk, SHA-256 `39fa4ed5…1099cf`) | **`178,0 GiB`** *(159,7 GiB RAM + 18,3 GiB SSD, `0,1–0,2 %` Lookups)* | **`2.7380`** *(`ln(PPL/base) = 0,0024` ≈ BF16!)* | **`0.14963`** *(−37,9 %)* | **`1.7259`** *(−31,8 %)* | **`88.58 %`** | ✅ **Verifiziert (Max-Qualität / Work Z4 & Solo-Qualitätsmodus):** `1712 t/s` `pp16K`, `44,5 / 83,2 / 46,2 t/s` (`r15` Default **ohne** `--homes-max-chunk` auf 16-GB-Karten!); besonders stark für Looped-Deutsch/Fakten/100K-Codebases, auf 183-GB-Host jedoch knapper RAM-Puffer (~15–20 GiB frei) |
 
 ### 3.3 Einordnung anderer Open-Weight-Modelle (Stand Dez. 2026)
 - **≤320B-Klasse (192 GB RAM + 2× 16 GB VRAM):** `ERNIE-5.5-Flash-Preview` (`MXFP4`, 280B/14B aktiv) bleibt das stärkste Coding-/Terminal-Agent-Modell in dieser Gewichtsklasse; `Hy4-flash-Hybrid-Q5_K/Q4_K` bietet das beste Qualitäts-/Geschwindigkeits-Verhältnis mit Vision (`SigLIP2`) & ~98 GiB RAM-Bedarf.

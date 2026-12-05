@@ -125,12 +125,89 @@ Beide Loop-Integrationen sind **100 % opt-in** (ohne `--loop-adapter` unverände
 | **DeepSeek-V4.1-Flash** (`UD-IQ2_XXS`) | [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) (`r5a-000250`, `sushi-dsv41-loop-v1`) | `"loop-passes": 2`, `"loop-cd-omega": 0.25`, `"loop-cd-decay-start": 6000`, `"loop-cd-decay-end": 12000`, `"loop-cd-min-omega": 0.0`, `"loop-cd-answer-omega": 0.0`, `"draft-experts": 64`, `"temperature": 0.7`, `"top-p": 0.95`, `"top-k": 64`, `"min-p": 0.05` |
 | **Qwen3.8-Flash-Next** (`NVFP4-DQ6_K`) | [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) (`merged_v31`, Basis [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), `alesha-v3`) | `"max-context": 262144` *(wichtig für ausreichend Elastic-KV-Pool bei langen `<think>`-Ketten)*, `"loop-passes": 2`, `"loop-cd-omega": 0.25`, `"loop-cd-decay-start": 6000`, `"loop-cd-decay-end": 12000`, `"loop-cd-min-omega": 0.0`, `"loop-cd-answer-omega": 0.0` |
 
-*Hinweis für lange Denkprozesse:* Für beide Looped-Modelle empfehlen sich im Produktivbetrieb zusätzlich `"thinking-max-codeblocks": 8`, `"thinking-repeat-chars": 140` und `"answer-room": "auto"`.
+*Hinweis für lange Denkprozesse:* Für beide Looped-Modelle empfehlen sich im Produktivbetrieb zusätzlich `"thinking-max-codeblocks": 8`, `"thinking-repeat-chars": 140` und `"answer-room": "auto"`. Die komplette CLI-Flag-Referenz, kopierbare Startbefehle und alle 80/80-LCB-v6-Ergebnisse stehen in **[`LOOP-ADAPTERS.md`](LOOP-ADAPTERS.md)**.
+
+### 5. Erprobte Referenz-`basalt_config.json` *(Home-Rig: 2× RTX 5070 Ti 16 GB, 270K Plus, 183 GiB RAM)*
+
+```json
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "alias": "qwen3.8-flash-next-nvfp4-nvfp4",
+      "gpu": "0,1", "gpu-mode": "peer", "prefill": "auto", "resident-experts": true,
+      "max-context": 262144, "kv": "int8", "vision": "dynamic", "fit-max-tokens": true,
+      "max-running": 3, "spec": 8, "vram-reserve-mib": 300,
+      "conversation-cache-mib": 24576, "conversation-cache-slots": 6, "conversation-cache-min-free-mib": 16384
+    },
+    {
+      "model": "/models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "alias": "qwen3.8-flash-next-looped",
+      "gpu": "0,1", "gpu-mode": "peer", "prefill": "auto", "resident-experts": true,
+      "max-context": 262144, "kv": "int8", "vision": "dynamic", "fit-max-tokens": true,
+      "max-running": 2, "spec": 8, "vram-reserve-mib": 300,
+      "conversation-cache-mib": 24576, "conversation-cache-slots": 6, "conversation-cache-min-free-mib": 16384,
+      "conversation-cache-dir": "/data/.cache/basalt/qwen38-looped/conversations",
+      "loop-adapter": "/models/adapters/Looped-Qwen3.8-Flash-Next/merged_v31/ckpt_final.safetensors",
+      "loop-passes": 2, "loop-cd-omega": 0.25, "loop-cd-decay-start": 6000, "loop-cd-decay-end": 12000,
+      "loop-cd-min-omega": 0.0, "loop-cd-answer-omega": 0.0,
+      "thinking-max-codeblocks": 8, "thinking-repeat-chars": 140, "answer-room": "auto"
+    },
+    {
+      "model": "/models/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
+      "alias": "DeepSeek-V4.1-Flash-1017",
+      "gpu": "1,0", "gpu-mode": "split", "max-context": 262144, "kv": "fp8", "vision": "dynamic",
+      "fit-max-tokens": true, "max-running": 3, "spec": 8, "draft-experts": 64, "split-peer-fetch": 0,
+      "vram-reserve-mib": 256, "ram-reserve-mib": 6144,
+      "conversation-cache-mib": 1536, "conversation-cache-slots": 4, "conversation-cache-min-free-mib": 10240,
+      "temperature": 0.7, "top-p": 0.95, "top-k": 64, "min-p": 0.05
+    },
+    {
+      "model": "/models/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
+      "alias": "DeepSeek-V4.1-Flash-1017-Looped",
+      "gpu": "1,0", "gpu-mode": "split", "max-context": 262144, "kv": "fp8", "vision": "dynamic",
+      "fit-max-tokens": true, "max-running": 2, "spec": 8, "draft-experts": 64, "split-peer-fetch": 0,
+      "vram-reserve-mib": 256, "ram-reserve-mib": 6144,
+      "conversation-cache-mib": 1536, "conversation-cache-slots": 4, "conversation-cache-min-free-mib": 10240,
+      "conversation-cache-dir": "/data/.cache/basalt/deepseek41-looped/conversations",
+      "loop-adapter": "/models/adapters/Looped-DeepSeek-V4.1-Flash/r5a-000250",
+      "loop-passes": 2, "loop-cd-omega": 0.25, "loop-cd-decay-start": 6000, "loop-cd-decay-end": 12000,
+      "loop-cd-min-omega": 0.0, "loop-cd-answer-omega": 0.0,
+      "thinking-max-codeblocks": 8, "thinking-repeat-chars": 140, "answer-room": "auto",
+      "temperature": 0.7, "top-p": 0.95, "top-k": 64, "min-p": 0.05
+    },
+    {
+      "model": "/models/Hy4-flash-Hybrid-25L-Q5_K-16L-Q4_K-Q5_K.basalt",
+      "alias": "hy4-flash-nvfp4",
+      "gpu": "1,0", "gpu-mode": "split", "max-context": 262144, "kv": "fp8", "vision": "dynamic",
+      "fit-max-tokens": true, "parallel": 2, "spec": 8, "vram-reserve-mib": 256,
+      "conversation-cache-mib": 16384, "conversation-cache-slots": 6, "conversation-cache-min-free-mib": 16384
+    },
+    {
+      "model": "/models/ERNIE-5.5-Flash-Preview-MXFP4.basalt",
+      "alias": "ernie-5.5-flash-preview-mxfp4",
+      "gpu": "0,1", "gpu-mode": "split", "max-context": 262144, "kv": "fp8",
+      "fit-max-tokens": true, "parallel": 2, "spec": 8, "vram-reserve-mib": 256, "ram-reserve-mib": 8192,
+      "conversation-cache-mib": 4096, "conversation-cache-slots": 4, "conversation-cache-min-free-mib": 12288
+    }
+  ],
+  "engine": {
+    "pool-affinity": "auto",
+    "pool-workers": 15,
+    "peer-reserve-mib": 420,
+    "ram-reserve-mib": 8192,
+    "conversation-cache-disk-mib": 16384
+  }
+}
+```
+*(Hinweis: Bei `UD-Q2_K_XL` auf 16-GB-Karten ebenfalls ohne `--homes-max-chunk` fahren; auf Multi-Channel-Servern / schmalem PCIe `"split-peer-fetch": 2` aktivieren.)*
 
 ---
 
-### 5. Weiterführende Dateien
+### 6. Weiterführende Dateien
+- **[`LOOP-ADAPTERS.md`](LOOP-ADAPTERS.md):** Komplette Loop-Adapter-Dokumentation (Quellen & MIT-Lizenzen, CLI-Referenz & Startbefehle, 80/80 LiveCodeBench-v6-Auswertung inkl. Laufzeit pro Schwierigkeitsstufe & Qualitäts-Ranking).
 - **[`PERFORMANCE.md`](PERFORMANCE.md):** Komplette Performance-Referenzkarte (Stock + Looped `r15`, 80/80 LiveCodeBench-v6-Overnight-Vergleich, Arrow-Lake-ABBA-Studien `#1218` & `#1236`, Long-Context- und Hybrid-Pack-Messwerte).
-- **[`MODELS-AND-EVALS.md`](MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen und Quant-Vergleiche.
+- **[`MODELS-AND-EVALS.md`](MODELS-AND-EVALS.md):** Übersicht aller veröffentlichten Hugging-Face-Modellkarten (`florian862-art`), KLD-/Layer-Sensitivity-Evaluierungen inkl. `DeepSeek UD-Q2_K_XL + Q5_K` und Quant-Vergleiche.
 - **[`LOOP-HALLUCINATION-ANALYSIS.md`](LOOP-HALLUCINATION-ANALYSIS.md):** Vollständige Postmortem- & Bisektions-Analyse zu Looped-DeepSeek-Halluzinationen und Draft-Acceptance-Einbrüchen (inkl. PR #1332/#1333, Stufen 0–4, Tail-Masse-Beweis und Diagnose-Playbook).
 - **[`regression-suite/README.md`](regression-suite/README.md):** Automatisierte 5-stufige Regressions- & Benchmark-Suite gegen feste Hardware-Baselines.
