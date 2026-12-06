@@ -138,6 +138,11 @@ void stq_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const flo
 /// The raw gate/up rows and the SwiGLU finish, as exl3_gu_rows_raw / exl3_gu_finish_swiglu.
 void stq_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
                      float* const* g_out, float* const* u_out, int r0, int r1);
+/// Same as stq_gu_rows_raw / stq_down_rows using caller-prepped Exl3Act arrays (avoids repeating exl3_prep per pool slice).
+void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
+                         const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1);
+void stq_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                           float* const* out, int r0, int r1);
 void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
                           float* const* u_buf, float* const* ff);
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); the same contract as exl3_down_rows.
@@ -152,6 +157,11 @@ void exl3_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const fl
 /// finish with exl3_gu_finish_swiglu once all tiles of the expert are done.
 void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
                       float* const* g_out, float* const* u_out, int r0, int r1);
+/// Same as exl3_gu_rows_raw / exl3_down_rows using caller-prepped Exl3Act arrays (avoids repeating exl3_prep per pool slice).
+void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
+                          const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1);
+void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                            float* const* out, int r0, int r1);
 void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
                            float* const* g_buf, float* const* u_buf, float* const* ff);
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); h[t] is the token's n_ff floats.
@@ -166,6 +176,8 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
 // the PAIR1 rows (stq_rows), n the halfword count; the same floats as the scalar kernel
 void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
+void stq_rows_avx2_vnni(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                        int r1);
 void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 }  // namespace exl3_detail
 

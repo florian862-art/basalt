@@ -286,6 +286,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    // Non-evicting PCIe fetch scratch: cold RAM misses stage into scratch without evicting hot resident VRAM experts,
+    // allowing kAdmitMargin / kVictimHalfLife to govern permanent slot promotions.
+    s.fetch_scratch = 20;
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free

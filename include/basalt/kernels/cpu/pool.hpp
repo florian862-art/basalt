@@ -301,6 +301,8 @@ private:
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
+    struct Exl3PoolBuf;
+    std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

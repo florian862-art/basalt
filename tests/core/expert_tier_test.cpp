@@ -438,6 +438,130 @@ int main() {
         }
         cudaFreeHost(h_rows);
     }
+    // v8 per-expert compact RAM packing beside GPU homes (homes_.main > 0, homes_.file == 0: e.g. 128 GiB workstation + 64 GiB VRAM)
+    {
+        constexpr int kQ6K = 14, kV8Layers = 2, kV8Homes = 12;
+        const kernels::NativeExpertLayout L_hi = kernels::native_expert_layout(kQ6K, kQ6K, kDim, kDim);
+        const kernels::NativeExpertLayout L_lo = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+        CHECK(L_hi.bytes > L_lo.bytes);
+        const std::string v8_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_v8_compact.bin";
+        std::vector<uint8_t> v8_data;
+        std::vector<core::ExpertTierSpec::Layer> v8_layers(kV8Layers);
+        uint64_t expected_cold_bytes = 0;
+        Lcg rng{12345};
+        for (int l = 0; l < kV8Layers; ++l) {
+            auto& ly = v8_layers[(size_t) l];
+            ly.gu_type = kQ6K;
+            ly.d_type = kQ6K;
+            ly.offset = v8_data.size();
+            ly.blob_bytes = L_hi.bytes;
+            ly.expert_gu_type.resize(kExperts);
+            ly.expert_up_type.resize(kExperts);
+            ly.expert_d_type.resize(kExperts);
+            ly.expert_offset.resize(kExperts);
+            ly.expert_bytes.resize(kExperts);
+            uint64_t rel = 0;
+            for (int e = 0; e < kExperts; ++e) {
+                const bool hot = e < 16;
+                const int ty = hot ? kQ6K : kQ4K;
+                const uint64_t sz = hot ? L_hi.bytes : L_lo.bytes;
+                ly.expert_gu_type[(size_t) e] = ty;
+                ly.expert_up_type[(size_t) e] = ty;
+                ly.expert_d_type[(size_t) e] = ty;
+                ly.expert_offset[(size_t) e] = rel;
+                ly.expert_bytes[(size_t) e] = sz;
+                if (e >= kV8Homes) expected_cold_bytes += sz;
+                const size_t base = v8_data.size();
+                v8_data.resize(base + (size_t) sz);
+                for (size_t i = 0; i < (size_t) sz; ++i) v8_data[base + i] = (uint8_t) rng.next();
+                rel += sz;
+            }
+        }
+        {
+            std::ofstream f(v8_path, std::ios::binary | std::ios::trunc);
+            f.write((const char*) v8_data.data(), (std::streamsize) v8_data.size());
+        }
+        const int v8_fd = platform::open_fd_utf8(v8_path);
+        CHECK(v8_fd >= 0);
+        if (v8_fd >= 0) {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = "test-v8-compact";
+            spec.n_layers = kV8Layers;
+            spec.n_expert = kExperts;
+            spec.top_k = 4;
+            spec.n_embd = kDim;
+            spec.n_ff = kDim;
+            spec.layers = v8_layers;
+            spec.path = v8_path;
+            spec.fd = v8_fd;
+            spec.range = core::FileRange(v8_path, 0, v8_data.size());
+            spec.diag_tier_vram = kV8Homes;
+            spec.keep_homes = true;   // force homes_.main = kV8Homes, homes_.ram = kExperts - kV8Homes, homes_.file = 0
+            spec.resident_budget = expected_cold_bytes;   // exact compact budget (< (36+1)*L_hi.bytes*2)
+            spec.fetch_scratch = 4;
+            spec.admit_margin = 2;
+            spec.victim_half_life = 64;
+            core::ExpertTier tier(spec);
+            float* h_rows = nullptr;
+            CHECK(cudaHostAlloc((void**) &h_rows, 32 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve reserve;
+            bool ok = tier.open(reserve, h_rows, plan, err);
+            if (ok) {
+                core::Loader loader;
+                ok = loader.run(plan, err) && tier.attach(err);
+            }
+            if (!ok) std::fprintf(stderr, "v8 compact homes: %s\n", err.c_str());
+            CHECK(ok);
+            if (ok) {
+                CHECK(tier.spill().experts == 0);
+                CHECK(tier.ram_bytes() == expected_cold_bytes);
+                CHECK(tier.ram_bytes() < (uint64_t) kV8Layers * (uint64_t) (kExperts - kV8Homes + 1) * L_hi.bytes);
+                for (int t = 0; t < 50; ++t) {
+                    tier.begin_token(1);
+                    for (int l = 0; l < kV8Layers; ++l) {
+                        int32_t ids[4] = {(t * 3 + 0) % kExperts, (t * 3 + 11) % kExperts,
+                                          (t * 3 + 23) % kExperts, (t * 3 + 37) % kExperts};
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tier.lookup(l, ids, 4, lk, err));
+                        if (tier.fetch(l, lk) > 0) {
+                            tier.await_fetch(nullptr);
+                            tier.release_fetch(nullptr);
+                        }
+                        tier.promote(l, lk);
+                        tier.mark_gap(nullptr);
+                        tier.pump(l, 4);
+                    }
+                }
+                tier.settle();
+                std::vector<uint8_t> back(L_hi.bytes);
+                for (int l = 0; l < kV8Layers; ++l) {
+                    const auto& ly = v8_layers[(size_t) l];
+                    for (int e = 0; e < kExperts; ++e) {
+                        const uint64_t sz = ly.expert_bytes[(size_t) e];
+                        const uint8_t* want = v8_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                        const core::ExpertTier::Source src = tier.locate(l, e);
+                        if (e < kV8Homes) {
+                            CHECK(src.dev != nullptr);
+                            if (src.dev) {
+                                CHECK(cudaMemcpy(back.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                CHECK(std::memcmp(back.data(), want, sz) == 0);
+                            }
+                        } else {
+                            CHECK(src.pinned != nullptr);
+                            if (src.pinned) CHECK(std::memcmp(src.pinned, want, sz) == 0);
+                        }
+                    }
+                }
+                std::printf("expert_tier_test: v8 compact RAM beside GPU homes ok (ram_bytes=%llu == expected=%llu)\n",
+                            (unsigned long long) tier.ram_bytes(), (unsigned long long) expected_cold_bytes);
+            }
+            cudaFreeHost(h_rows);
+            platform::close_fd(v8_fd);
+        }
+    }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

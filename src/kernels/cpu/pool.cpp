@@ -19,6 +19,14 @@
 
 namespace basalt::kernels::cpu {
 
+struct ExpertPool::Exl3PoolBuf {
+    Exl3Act g_act[MAXT];
+    Exl3Act u_act[MAXT];
+    Exl3Act d_act[MAXT];
+    std::atomic<uint8_t> g_state[MAXT];   // 0 = idle, 1 = prepping, 2 = ready
+    std::atomic<uint8_t> u_state[MAXT];
+};
+
 namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
@@ -537,12 +545,40 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         return;
     }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
+        const Exl3Isa isa = exl3_isa();
+        const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
+        const uint8_t* vec = j.blob + jf.bytes - jf.tail;
+        const uint8_t* suh_g = vec;
+        const uint8_t* suh_u = vec + 2 * (ne + nf);
+        const auto* const* xp = (const float* const*) j.nact;
+        Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+        const Exl3Act* ga[MAXT];
+        const Exl3Act* ua[MAXT];
         float* gp[MAXT];
         float* up[MAXT];
-        for (int t = 0; t < j.nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
+        for (int t = 0; t < j.nt; ++t) {
+            gp[t] = sb.ff[t];
+            up[t] = sb.exl3_u[t];
+            ga[t] = &eb.g_act[t];
+            ua[t] = &eb.u_act[t];
+        }
+        const auto ensure_prep = [&](std::atomic<uint8_t> (&st)[MAXT], Exl3Act (&act)[MAXT], const uint8_t* suh) {
+            for (int t = 0; t < j.nt; ++t) {
+                if (st[t].load(std::memory_order_acquire) == 2) continue;
+                uint8_t expect = 0;
+                if (st[t].compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) {
+                    exl3_prep(isa, xp[t], suh, ne, act[t]);
+                    st[t].store(2, std::memory_order_release);
+                }
+            }
+            for (int t = 0; t < j.nt; ++t)
+                while (st[t].load(std::memory_order_acquire) != 2) basalt::platform::cpu_relax();
+        };
+        ensure_prep(eb.g_state, eb.g_act, suh_g);
+        ensure_prep(eb.u_state, eb.u_act, suh_u);
         if (stq_pair_supported(jf.gu_type))
-            stq_gu_rows_raw(exl3_isa(), jf, j.blob, (const float* const*) j.nact, j.nt, gp, up, r0, r1);
-        else exl3_gu_rows_raw(exl3_isa(), jf, j.blob, (const float* const*) j.nact, j.nt, gp, up, r0, r1);
+            stq_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
+        else exl3_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
         return;
     }
     float* ff[MAXT];
@@ -561,6 +597,16 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         q2_rows_any(j.blob + jf.down_off, jf.d_row, (int) (jf.n_ff / 64), a2, j.nt, j.out, r0, r1);
         return;
     }
+    if (exl3_supported(jf.d_type) || stq_pair_supported(jf.d_type)) {
+        const Exl3Isa isa = exl3_isa();
+        const Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+        const Exl3Act* da[MAXT];
+        for (int t = 0; t < j.nt; ++t) da[t] = &eb.d_act[t];
+        if (stq_pair_supported(jf.d_type))
+            stq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+        else exl3_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+        return;
+    }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
@@ -570,12 +616,20 @@ void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
+        const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
         if (stq_pair_supported(jf.gu_type))
-            stq_gu_finish_swiglu(exl3_isa(), jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
-        else exl3_gu_finish_swiglu(exl3_isa(), jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+            stq_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+        else exl3_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+        if (exl3_supported(jf.d_type) || stq_pair_supported(jf.d_type)) {
+            const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
+            const uint8_t* suh_d = mjobs_[e].blob + jf.bytes - jf.tail + 4 * (ne + nf);
+            Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+            for (int t = 0; t < mjobs_[e].nt; ++t) exl3_prep(isa, sb.ff[t], suh_d, nf, eb.d_act[t]);
+            return;
+        }
     }
     for (int t = 0; t < mjobs_[e].nt; ++t)
         if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
@@ -653,6 +707,26 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
         fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, (int) f.n_ff / 16));
         fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, (int) f.n_embd / kExl3Had));
+    }
+    bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
+                    exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
+    for (int e = 0; !any_exl3 && e < nb; ++e)
+        if (jobs[e].fmt)
+            any_exl3 = exl3_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->gu_type) ||
+                       exl3_supported(jobs[e].fmt->d_type) || stq_pair_supported(jobs[e].fmt->d_type);
+    if (any_exl3) {
+        if ((int) exl3_buf_.size() < nb) {
+            const size_t prev = exl3_buf_.size();
+            exl3_buf_.resize((size_t) nb);
+            for (size_t i = prev; i < (size_t) nb; ++i) exl3_buf_[i].reset(new Exl3PoolBuf);
+        }
+        for (int e = 0; e < nb; ++e) {
+            const int nt = (std::min)(jobs[e].nt, MAXT);
+            for (int t = 0; t < nt; ++t) {
+                exl3_buf_[(size_t) e]->g_state[t].store(0, std::memory_order_relaxed);
+                exl3_buf_[(size_t) e]->u_state[t].store(0, std::memory_order_relaxed);
+            }
+        }
     }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);

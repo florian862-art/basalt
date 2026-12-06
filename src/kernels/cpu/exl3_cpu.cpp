@@ -313,6 +313,33 @@ void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, cons
     }
 }
 
+void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
+                          const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1) {
+    r0 = up16(r0);
+    r1 = up16(r1);
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        exl3_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
+        exl3_rows(isa, f.gu_type, blob + f.up_off, ne, u_act + t0, n, u_out + t0, r0, r1);
+    }
+}
+
+void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                            float* const* out, int r0, int r1) {
+    r0 = up128(r0);
+    r1 = up128(r1);
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* svh_d = blob + f.bytes - f.tail + 4 * (ne + nf) + 2 * nf;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        exl3_rows(isa, f.d_type, blob + f.down_off, nf, d_act + t0, n, out + t0, r0, r1);
+        for (int t = 0; t < n; ++t) exl3_finish(isa, out[t0 + t], svh_d, r0, r1);
+    }
+}
+
 void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
                            float* const* g_buf, float* const* u_buf, float* const* ff) {
     const int ne = (int) f.n_embd, nf = (int) f.n_ff;

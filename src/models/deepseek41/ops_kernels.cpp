@@ -1082,7 +1082,92 @@ public:
             kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
                                                    dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
         };
+        // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
+        const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) {
+            unsigned long long ptr[core::ExpertTier::kMaxK];
+            int32_t gstart[core::ExpertTier::kMaxK + 1];
+            int32_t dst[kLookupK], tok_i[kLookupK];
+            uint32_t vec_off[core::ExpertTier::kMaxK], dn_off[core::ExpertTier::kMaxK];
+            int gu_t_of[core::ExpertTier::kMaxK], d_t_of[core::ExpertTier::kMaxK];
+            size_t up_off_of[core::ExpertTier::kMaxK];
+            const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, g_.n_ff_exp);
+            int ng = 0, ne = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
+                const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, n, g_.n_ff_exp);
+                ptr[ng] = (unsigned long long) lk.dev[i];
+                gstart[ng] = ne;
+                vec_off[ng] = (uint32_t) (lb.bytes - vec_bytes);
+                dn_off[ng] = (uint32_t) lb.down_off;
+                gu_t_of[ng] = gt;
+                d_t_of[ng] = dt;
+                up_off_of[ng] = lb.up_off;
+                for (int j = start[i]; j < start[i + 1]; ++j) {
+                    dst[ne] = row[j];
+                    tok_i[ne] = tok[j];
+                    ++ne;
+                }
+                ++ng;
+            }
+            if (ng == 0) return;
+            gstart[ng] = ne;
+            int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
+            kernels::Exl3RateBucket gu_b[32], d_b[32];
+            int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+            bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
+            for (int g0 = 0; g0 < ng; ++g0) {
+                if (!gdone[g0]) {
+                    const int t = gu_t_of[g0];
+                    const int off = gpos;
+                    for (int g = g0; g < ng; ++g)
+                        if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+                    gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
+                }
+                if (!ddone[g0]) {
+                    const int t = d_t_of[g0];
+                    const int off = dpos;
+                    for (int g = g0; g < ng; ++g)
+                        if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+                    d_b[n_d++] = {t, off, dpos - off, 0};
+                }
+            }
+            // Pack only active words: [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne) | vec(ng) | dn(ng) | gui(ng) | di(ng)]
+            constexpr size_t kMaxV8Words = 7 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;
+            static_assert(kMaxV8Words * 4 <= (size_t) kMaxPlanBuckets * kPlanSlotBytes, "packed v8 plan fits ex_plan");
+            uint32_t words[kMaxV8Words];
+            const int off_start = 2 * ng;
+            const int off_ng = off_start + ng + 1;
+            const int off_dst = off_ng + 1;
+            const int off_tok = off_dst + ne;
+            const int off_vec = off_tok + ne;
+            const int off_dn = off_vec + ng;
+            const int off_gui = off_dn + ng;
+            const int off_di = off_gui + ng;
+            const int total_words = off_di + ng;
+            std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+            std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+            words[off_ng] = (uint32_t) ng;
+            std::memcpy(words + off_dst, dst, (size_t) ne * 4);
+            std::memcpy(words + off_tok, tok_i, (size_t) ne * 4);
+            std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+            std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+            std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+            std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+            put_words(words, dev_plan_base, total_words, stream);
+            auto* dp = (uint32_t*) dev_plan_base;
+            kernels::exl3_expert_grouped_v8(n, g_.n_ff_exp, (const unsigned long long*) dp,
+                                            (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                            (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                            dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                            (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
+                                            ex_scr_, ex_rows_, stream, g_.clamp_exp[(size_t) il]);
+        };
         const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
+            if (layer_is_exl3(el)) {
+                dispatch_v8_exl3(fetched, dev_plan_base);
+                return;
+            }
             bool done[core::ExpertTier::kMaxK] = {};
             int bucket = 0;
             for (int i0 = 0; i0 < nu; ++i0) {
@@ -1117,6 +1202,7 @@ public:
             if (n_fetched) {
                 tier_->await_fetch(st);
                 dispatch_v8(true, ex_plan2_);
+                tier_->release_fetch(st);
             }
         } else {
             const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
@@ -1145,6 +1231,7 @@ public:
                 const int ng = make_plan(plan, true, entries);
                 tier_->await_fetch(st);
                 gpu_share_L(L, plan, ex_plan2_, ng, entries);
+                tier_->release_fetch(st);
             }
         }
         // the second card's fetched experts run once their copies land, long after these launches
@@ -1267,6 +1354,80 @@ public:
         // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them
         if (per_expert) {
             const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
+                if (layer_is_exl3(el)) {
+                    unsigned long long ptr[8];
+                    int32_t gstart[9], dst[8], tok_i[8];
+                    uint32_t vec_off[8], dn_off[8];
+                    int gu_t_of[8], d_t_of[8];
+                    size_t up_off_of[8];
+                    const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(g_.n_embd, g_.n_ff_exp);
+                    int ng = 0;
+                    for (int k = 0; k < K; ++k) {
+                        if (!lk.dev[k] || lk.fetched[k] != fetched) continue;
+                        const int gt = el.gu_type_of(lk.experts[k]), dt = el.d_type_of(lk.experts[k]);
+                        const kernels::NativeExpertLayout lb =
+                            kernels::exl3_expert_layout(gt, dt, g_.n_embd, g_.n_ff_exp);
+                        ptr[ng] = (unsigned long long) lk.dev[k];
+                        gstart[ng] = ng;
+                        dst[ng] = k;
+                        tok_i[ng] = 0;
+                        vec_off[ng] = (uint32_t) (lb.bytes - vec_bytes);
+                        dn_off[ng] = (uint32_t) lb.down_off;
+                        gu_t_of[ng] = gt;
+                        d_t_of[ng] = dt;
+                        up_off_of[ng] = lb.up_off;
+                        ++ng;
+                    }
+                    if (ng == 0) return;
+                    gstart[ng] = ng;
+                    int32_t gu_idx[8], d_idx[8];
+                    kernels::Exl3RateBucket gu_b[8], d_b[8];
+                    int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+                    bool gdone[8] = {}, ddone[8] = {};
+                    for (int g0 = 0; g0 < ng; ++g0) {
+                        if (!gdone[g0]) {
+                            const int t = gu_t_of[g0], off = gpos;
+                            for (int g = g0; g < ng; ++g)
+                                if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+                            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
+                        }
+                        if (!ddone[g0]) {
+                            const int t = d_t_of[g0], off = dpos;
+                            for (int g = g0; g < ng; ++g)
+                                if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+                            d_b[n_d++] = {t, off, dpos - off, 0};
+                        }
+                    }
+                    uint32_t words[9 * 8 + 4];
+                    const int off_start = 2 * ng;
+                    const int off_ng = off_start + ng + 1;
+                    const int off_dst = off_ng + 1;
+                    const int off_tok = off_dst + ng;
+                    const int off_vec = off_tok + ng;
+                    const int off_dn = off_vec + ng;
+                    const int off_gui = off_dn + ng;
+                    const int off_di = off_gui + ng;
+                    const int total_words = off_di + ng;
+                    std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+                    std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+                    words[off_ng] = (uint32_t) ng;
+                    std::memcpy(words + off_dst, dst, (size_t) ng * 4);
+                    std::memcpy(words + off_tok, tok_i, (size_t) ng * 4);
+                    std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+                    std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+                    std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+                    std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+                    put_words(words, dev_plan_base, total_words, stream);
+                    auto* dp = (uint32_t*) dev_plan_base;
+                    kernels::exl3_expert_grouped_v8(g_.n_embd, g_.n_ff_exp, (const unsigned long long*) dp,
+                                                    (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                    (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                                    dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b,
+                                                    n_gu, (const int32_t*) (dp + off_di), d_b, n_d, ng,
+                                                    (const float*) act_buf, ex_scr_, ex_rows_, stream,
+                                                    g_.clamp_exp[(size_t) il]);
+                    return;
+                }
                 bool done[8] = {};
                 int bucket = 0;
                 for (int k0 = 0; k0 < K; ++k0) {
@@ -1300,6 +1461,7 @@ public:
             if (n_fetched) {
                 tier_->await_fetch(st);
                 dispatch_v8(true, ex_plan2_);
+                tier_->release_fetch(st);
             }
         } else {
             const auto make_plan = [&](ExpertPlan& pl, bool fetched) {
@@ -1355,6 +1517,7 @@ public:
                 ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
                 kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
                                                        dp->tok, n_fetched, n_fetched, act_buf, ex_scr_, ex_rows_, stream);
+                tier_->release_fetch(st);
             }
         }
         // the second card's fetched experts run once their copies land, long after these launches

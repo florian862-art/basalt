@@ -111,9 +111,8 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
             int16_t* qp = a.qp[8 * b + kt];
             _mm256_store_si256((__m256i*) qp, _mm256_permutevar8x32_epi32(q16, ix0));
             _mm256_store_si256((__m256i*) (qp + 16), _mm256_permutevar8x32_epi32(q16, ix1));
-            // the PAIR1 kernels read the tile's inputs in order (each input twice in qp)
-            int16_t* qi = a.qi + 16 * (8 * b + kt);
-            for (int s = 0; s < 32; ++s) qi[kExl3Slot[s]] = qp[s];
+            // the PAIR1 kernels read the tile's inputs in order: packs_epi32 leaves qwords [0..3, 8..11, 4..7, 12..15]
+            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), _mm256_permute4x64_epi64(q16, 0xD8));
         }
         const int32_t qsum = sum4(_mm_add_epi32(_mm256_castsi256_si128(qs), _mm256_extracti128_si256(qs, 1)));
         a.qs[b] = qsum;

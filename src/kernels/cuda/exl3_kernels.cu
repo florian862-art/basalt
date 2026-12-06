@@ -298,12 +298,14 @@ __device__ __forceinline__ void exl3_in_stage(unsigned bx, unsigned by, unsigned
                                               const int32_t* __restrict__ grp_start,
                                               const int32_t* __restrict__ n_groups,
                                               const int32_t* __restrict__ ent_tok, const float* __restrict__ x, ActRef xa,
-                                              size_t vec_off, int n_embd, int n_ff, long long cap) {
+                                              size_t vec_off, const uint32_t* __restrict__ grp_vec_off, int n_embd,
+                                              int n_ff, long long cap) {
     pdl_launch_dependents();
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     const int nb = n_embd / kHad, m = bx / nb, b = bx % nb, i = b * kHad + tx;
-    const __half* suh = (const __half*) (grp_ptr[g] + vec_off) + (m ? n_embd + n_ff : 0);
+    const size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
+    const __half* suh = (const __half*) (grp_ptr[g] + vo) + (m ? n_embd + n_ff : 0);
     const float v = fwht128(x[(size_t) ent_tok[e] * n_embd + i] * __half2float(suh[i]), sm, tx);
     split128(v, smax, xa, (size_t) m * cap + e, n_embd, b, tx);
 }
@@ -312,11 +314,13 @@ __global__ void __launch_bounds__(kHad) exl3_in_kernel(const unsigned long long*
                                                        const int32_t* __restrict__ grp_start,
                                                        const int32_t* __restrict__ n_groups,
                                                        const int32_t* __restrict__ ent_tok, const float* __restrict__ x,
-                                                       ActRef xa, size_t vec_off, int n_embd, int n_ff, long long cap) {
+                                                       ActRef xa, size_t vec_off,
+                                                       const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
+                                                       long long cap) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_in_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, ent_tok, x, xa,
-                  vec_off, n_embd, n_ff, cap);
+                  vec_off, grp_vec_off, n_embd, n_ff, cap);
 }
 
 // h[e] = H (suh_d * silu(g) * u), split,  g = H (gate inner) * svh_g,  u = H (up inner) * svh_u.
@@ -325,14 +329,15 @@ __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigne
                                                const unsigned long long* __restrict__ grp_ptr,
                                                const int32_t* __restrict__ grp_start,
                                                const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
-                                               ActRef ha, size_t vec_off, int n_embd, int n_ff, long long cap,
-                                               float swiglu_limit) {
+                                               ActRef ha, size_t vec_off, const uint32_t* __restrict__ grp_vec_off,
+                                               int n_embd, int n_ff, long long cap, float swiglu_limit) {
     pdl_launch_dependents();
     pdl_wait();
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     const int i = bx * kHad + tx;
-    const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
+    const size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
+    const __half* vec = (const __half*) (grp_ptr[g] + vo);
     float gv = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
     float uv = fwht128(gu[((size_t) cap + e) * n_ff + i], sm, tx) * __half2float(vec[2 * n_embd + n_ff + i]);
     if (swiglu_limit > 0.f) {
@@ -346,12 +351,13 @@ __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigne
 __global__ void __launch_bounds__(kHad) exl3_mid_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
-                                                        ActRef ha, size_t vec_off, int n_embd, int n_ff, long long cap,
-                                                        float swiglu_limit) {
+                                                        ActRef ha, size_t vec_off,
+                                                        const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
+                                                        long long cap, float swiglu_limit) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_mid_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, gu, ha,
-                   vec_off, n_embd, n_ff, cap, swiglu_limit);
+                   vec_off, grp_vec_off, n_embd, n_ff, cap, swiglu_limit);
 }
 
 // out[dst[e]] = H (down inner) * svh_d.  Grid (n_embd / 128, cap).
@@ -360,12 +366,14 @@ __device__ __forceinline__ void exl3_out_stage(unsigned bx, unsigned by, unsigne
                                                const int32_t* __restrict__ grp_start,
                                                const int32_t* __restrict__ n_groups,
                                                const int32_t* __restrict__ ent_dst, const float* __restrict__ dn,
-                                               float* __restrict__ out, size_t vec_off, int n_embd, int n_ff) {
+                                               float* __restrict__ out, size_t vec_off,
+                                               const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff) {
     pdl_wait();
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     const int i = bx * kHad + tx;
-    const __half* svh = (const __half*) (grp_ptr[g] + vec_off) + 2 * (n_embd + n_ff) + n_ff;
+    const size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
+    const __half* svh = (const __half*) (grp_ptr[g] + vo) + 2 * (n_embd + n_ff) + n_ff;
     out[(size_t) ent_dst[e] * n_embd + i] = fwht128(dn[(size_t) e * n_embd + i], sm, tx) * __half2float(svh[i]);
 }
 
@@ -373,10 +381,11 @@ __global__ void __launch_bounds__(kHad) exl3_out_kernel(const unsigned long long
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_dst, const float* __restrict__ dn,
-                                                        float* __restrict__ out, size_t vec_off, int n_embd, int n_ff) {
+                                                        float* __restrict__ out, size_t vec_off,
+                                                        const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff) {
     __shared__ float sm[kHad];
     exl3_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_ptr, grp_start, n_groups, ent_dst, dn, out,
-                   vec_off, n_embd, n_ff);
+                   vec_off, grp_vec_off, n_embd, n_ff);
 }
 
 struct RowsArgs {
@@ -389,6 +398,9 @@ struct RowsArgs {
     size_t mat_stride;   // bytes from one matrix to the next
     long long cap;
     int n_mat, n_in, n_out;
+    const int32_t* grp_idx = nullptr;      // null: groups 0..*n_groups-1; non-null: bucket indices
+    const uint32_t* grp_mat_off = nullptr; // null: scalar mat_off; non-null: per-group byte offset
+    int bucket_n = 0;                      // count of groups in grp_idx when grp_idx != nullptr
 };
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
@@ -525,17 +537,21 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
     float* om = a.out + (size_t) m * a.cap * a.n_out;
-    const int ng = *a.n_groups;
+    const int ng = a.grp_idx ? a.bucket_n : *a.n_groups;
     pdl_launch_dependents();
     if ((int) by < ng) {   // the plan and the weights were written before this call: the first band into L2
-        const char* t0 = (const char*) (a.grp_ptr[by] + a.mat_off + m * a.mat_stride) +
+        const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
+        const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : a.mat_off;
+        const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
                          band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
         for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
     }
     pdl_wait();
-    for (int g = by; g < ng; g += gridDim.y) {
-        const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + a.mat_off + m * a.mat_stride) +
+    for (int bi = by; bi < ng; bi += gridDim.y) {
+        const int g = a.grp_idx ? a.grp_idx[bi] : bi;
+        const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g] : a.mat_off;
+        const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff + m * a.mat_stride) +
                                 band_words<K2, N>(band, kt_n);
         const int e1 = a.grp_start[g + 1];
         for (int e = a.grp_start[g]; e < e1; e += 8)
@@ -866,19 +882,81 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     const unsigned ce = (unsigned) cap_entries;
 
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
-                                                                       ne, nf, (long long) cap_entries);
+                                                                       nullptr, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
     RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, L.up_off, (long long) cap_entries, 2, ne, nf};
     if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
     if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
-               (const float*) dn, out, vec_off, ne, nf);
+               (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf);
     check("exl3_expert_grouped");
+}
+
+void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long long* grp_ptr,
+                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                            const int32_t* ent_tok, const uint32_t* grp_vec_off, const uint32_t* grp_down_off,
+                            const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
+                            const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
+                            int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
+                            float swiglu_limit) {
+    if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
+        basalt::log::error("basalt", "exl3_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
+                           (long long) n_embd, (long long) n_ff, (long long) cap_entries);
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) n_embd, nf = (int) n_ff;
+    const size_t c = (size_t) cap_entries, f = sizeof(float);
+    uint8_t* p = (uint8_t*) scratch;
+    auto split = [&](size_t rows, int n) {
+        ActRef r;
+        r.hi = (__half*) p;
+        p += al256(rows * (size_t) n * sizeof(__half));
+        r.lo = (__half*) p;
+        p += al256(rows * (size_t) n * sizeof(__half));
+        r.inv = (float*) p;
+        p += al256(rows * (size_t) (n / kHad) * f);
+        return r;
+    };
+    const ActRef xa = split(2 * c, ne);
+    float* gu = (float*) p;
+    p += al256(2 * c * (size_t) nf * f);
+    const ActRef ha = split(c, nf);
+    float* dn = (float*) p;
+    const unsigned ce = (unsigned) cap_entries;
+
+    exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
+                                                                         0, grp_vec_off, ne, nf, (long long) cap_entries);
+    PdlScope pdl(true);
+    for (int bi = 0; bi < n_gu_buckets; ++bi) {
+        const Exl3RateBucket& b = gu_buckets[bi];
+        if (b.count <= 0) continue;
+        RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, b.up_off, (long long) cap_entries, 2, ne, nf,
+                   gu_grp_idx + b.off, nullptr, b.count};
+        const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
+        if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, a);
+        else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
+    }
+    launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
+    for (int bi = 0; bi < n_d_buckets; ++bi) {
+        const Exl3RateBucket& b = d_buckets[bi];
+        if (b.count <= 0) continue;
+        RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, 0, (size_t) 0, (long long) cap_entries, 1, nf, ne,
+                   d_grp_idx + b.off, grp_down_off, b.count};
+        const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
+        if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, d);
+        else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
+    }
+    launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
+               (const float*) dn, out, (size_t) 0, grp_vec_off, ne, nf);
+    check("exl3_expert_grouped_v8");
 }
 
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {

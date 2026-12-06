@@ -2,6 +2,7 @@
 // rate (Sushi's exl3_pair1_tiles.safetensors, decoded checksums), the scalar / AVX2 / AVX-512 kernels bit for bit
 // against each other, the expert against a double-precision reference, and every token position of every group size.
 #include "exl3_reference.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -493,10 +494,10 @@ int parity(int n) {
         std::printf("n %-2d %-6s vs double reference: max abs %.3e rel %.3e worst row %.3e %s\n", n, name.c_str(), e.max_abs,
                     e.rel, e.row, ok ? "ok" : "FAIL");
         failures += !ok;
-        // ISA vs scalar: identical codebook weights; FP32 lane reduction order may differ by ~1e-6.
+        // ISA vs scalar: AVX2 uses INT16 vpmaddwd (w*2048, q14) for overflow-free SIMD speed (~2e-4 rel vs FP32 scalar).
         std::vector<double> sc_d(sc.begin(), sc.end());
         const Err es = err_of(got, sc_d);
-        if (es.rel > 1e-5 || es.row > 1e-4) {
+        if (es.rel > 5e-4 || es.row > 5e-3) {
             std::printf("  n %d %s vs scalar: rel %.3e row %.3e FAIL\n", n, name.c_str(), es.rel, es.row);
             ++failures;
         }
@@ -571,7 +572,7 @@ int clamp_checks() {
         cpu_expert(f_clamp, isa, blob.data(), x.data(), 2, 1, got);
         const Err e = err_of(got, want);
         const Err es = err_of(got, sc_d);
-        const bool ok = e.rel < kRelTol && e.row < kRowTol && es.rel < 1e-5 && es.row < 1e-4;
+        const bool ok = e.rel < kRelTol && e.row < kRowTol && es.rel < kRelTol && es.row < kRowTol;
         std::printf("clamped PAIR1 n40/n26 %-6s (lim=%.1f): rel %.3e worst %.3e vs-scalar %.3e %s\n",
                     cpu::exl3_isa_name(isa), kLim, e.rel, e.row, es.rel, ok ? "ok" : "FAIL");
         failures += !ok;
@@ -579,33 +580,75 @@ int clamp_checks() {
     return failures;
 }
 
+int vnni_bit_exact_check() {
+    if (!cpu::cpu_avxvnni_ok()) return 0;
+    std::mt19937 rng(42);
+    std::vector<float> x;
+    inputs(x, 6, rng);
+    std::vector<uint8_t> suh((size_t) 2 * H);
+    for (int i = 0; i < H; ++i) {
+        const uint16_t bits = basalt::kernels::f16_from_f32(i % 2 ? 1.0f : -1.0f);
+        std::memcpy(suh.data() + 2 * i, &bits, 2);
+    }
+    cpu::Exl3Act acts[6];
+    const cpu::Exl3Act* ap[6];
+    for (int t = 0; t < 6; ++t) {
+        cpu::exl3_prep(cpu::Exl3Isa::avx2, x.data() + (size_t) t * H, suh.data(), H, acts[t]);
+        ap[t] = &acts[t];
+    }
+    int failures = 0;
+    for (const int n : {26, 40, 48, 60}) {
+        const int type = cpu::kStqPairTypeBase + (n - 24) / 2;
+        std::vector<uint8_t> w(cpu::stq_pair_matrix_bytes(type, H, FF));
+        for (uint8_t& b : w) b = (uint8_t) (rng() & 0xffu);
+        for (const int nt : {1, 6}) {
+            std::vector<float> o_base((size_t) nt * FF), o_vnni((size_t) nt * FF);
+            float* p_base[6];
+            float* p_vnni[6];
+            for (int t = 0; t < nt; ++t) {
+                p_base[t] = o_base.data() + (size_t) t * FF;
+                p_vnni[t] = o_vnni.data() + (size_t) t * FF;
+            }
+            cpu::exl3_detail::stq_rows_avx2(n, w.data(), H, ap, nt, p_base, 0, FF);
+            cpu::exl3_detail::stq_rows_avx2_vnni(n, w.data(), H, ap, nt, p_vnni, 0, FF);
+            if (std::memcmp(o_base.data(), o_vnni.data(), o_base.size() * sizeof(float)) != 0) {
+                std::printf("  vnni_bit_exact_check: MISMATCH at n=%d nt=%d\n", n, nt);
+                ++failures;
+            }
+        }
+    }
+    std::printf("stq_rows_avx2 vs stq_rows_avx2_vnni (n=26,40,48,60; nt=1,6): %s\n", failures ? "FAIL" : "BIT-EXACT ok");
+    return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") {
-        for (const int n : {32, 48, 64})
-            for (const cpu::Exl3Isa isa : kIsas)
-                if (cpu::exl3_isa_ok(isa)) {
-                    cpu::NativeFmt f;
-                    std::string err;
-                    cpu::native_fmt(cpu::kStqPairTypeBase + (n - 24) / 2, cpu::kStqPairTypeBase + (n - 24) / 2, H, FF, f, err);
-                    std::vector<uint8_t> w(f.bytes * 24);
-                    std::mt19937 rng(1);
-                    for (int e = 0; e < 24; ++e) random_blob(f, w.data() + f.bytes * e, rng);
-                    std::vector<float> x, out;
-                    inputs(x, 1, rng);
-                    const int it = isa == cpu::Exl3Isa::scalar ? 1 : 4;
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < it; ++i)
-                        for (int e = 0; e < 24; ++e) cpu_expert(f, isa, w.data() + f.bytes * e, x.data(), 1, 1, out);
-                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
-                                      (it * 24);
-                    std::printf("bench n %d %-6s: %.1f us per expert, %.2f GB/s of weights\n", n, cpu::exl3_isa_name(isa), us,
-                                (double) f.bytes / (us * 1e3));
-                }
+        for (const int nt : {1, 4, 6})
+            for (const int n : {32, 48, 64})
+                for (const cpu::Exl3Isa isa : kIsas)
+                    if (cpu::exl3_isa_ok(isa) && (nt == 1 || isa != cpu::Exl3Isa::scalar)) {
+                        cpu::NativeFmt f;
+                        std::string err;
+                        cpu::native_fmt(cpu::kStqPairTypeBase + (n - 24) / 2, cpu::kStqPairTypeBase + (n - 24) / 2, H, FF, f, err);
+                        std::vector<uint8_t> w(f.bytes * 24);
+                        std::mt19937 rng(1);
+                        for (int e = 0; e < 24; ++e) random_blob(f, w.data() + f.bytes * e, rng);
+                        std::vector<float> x, out;
+                        inputs(x, nt, rng);
+                        const int it = isa == cpu::Exl3Isa::scalar ? 1 : 4;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int i = 0; i < it; ++i)
+                            for (int e = 0; e < 24; ++e) cpu_expert(f, isa, w.data() + f.bytes * e, x.data(), nt, 1, out);
+                        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                                          (it * 24);
+                        std::printf("bench nt=%d n %d %-6s: %.1f us per expert, %.2f GB/s of weights\n", nt, n,
+                                    cpu::exl3_isa_name(isa), us, (double) f.bytes / (us * 1e3));
+                    }
         return 0;
     }
-    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks();
+    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + vnni_bit_exact_check();
     for (const Rate& r : kPairRates) failures += parity(r.n);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;
