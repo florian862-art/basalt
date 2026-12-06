@@ -70,7 +70,10 @@ struct DsLoopBundleHost {
     std::map<int, DsEntryHost> entries;         ///< key: pass q in [1, passes-1]
     std::map<int, DsLayerLoRAHost> core_lora;   ///< key: layer id in [core_start, core_end)
     std::map<int, DsLayerLoRAHost> coda_lora;   ///< key: layer id in [core_end, n_layers)
+    uint64_t fingerprint = 0;                   ///< canonical content hash over all parsed weights & metadata
 };
+
+struct DsLoopRuntimeCfg;
 
 /// Reads a `sushi-dsv41-loop-v1` export directory (`loop.json`, `entry.safetensors`, `core/`, `coda/`) into `out`,
 /// validating every expected LoRA target strictly.  `expected_n_layers` (<= 0: unchecked) bounds the coda layers.
@@ -79,6 +82,10 @@ bool ds41_loop_parse_host(const std::string& dir, int expected_n_layers, DsLoopB
 
 /// Exact device weight bytes `DsLoopAdapter::upload` will allocate for `h` (used before `split_open()` to budget VRAM).
 uint64_t ds41_loop_host_weight_bytes(const DsLoopBundleHost& h);
+
+/// Deterministic state identity string for `ModelDesc::state_identity` (empty when `run_passes < 2 && !h.control`,
+/// matching stock so non-looped runs share the stock conversation cache).  Host only: no CUDA.
+std::string ds41_loop_state_identity(const DsLoopBundleHost& h, int run_passes, const DsLoopRuntimeCfg& cfg);
 
 // ---- device bundle (owned by DsModel) ---------------------------------------------------------------------------
 

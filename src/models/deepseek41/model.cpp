@@ -798,8 +798,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         lcfg.think_end_id = req.loop_think_end_id;
         if (!loop_adapter_->upload(*loop_host, loop_run_passes, lcfg, g.n_layers, summary, err))
             return {model::Status::Error, "deepseek41: " + err};
+        desc_.state_identity =
+            loop_adapter_->active() ? ds41_loop_state_identity(*loop_host, loop_adapter_->passes(), lcfg) : std::string{};
         basalt::log::info("basalt deepseek41", "loop adapter loaded on CUDA%d: %s", card_device(head_card()), summary.c_str());
         loop_host.reset();
+    } else {
+        desc_.state_identity.clear();
     }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
