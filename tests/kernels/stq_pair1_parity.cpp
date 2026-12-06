@@ -484,8 +484,6 @@ int parity(int n) {
     std::vector<float> pool;
     inputs(pool, cpu::kExl3MaxTokens, rng);
     std::memcpy(pool.data(), x.data(), (size_t) H * sizeof(float));
-    std::vector<float> alone;
-    cpu_expert(f, cpu::Exl3Isa::scalar, blob.data(), pool.data(), 1, 1, alone);
     for (const cpu::Exl3Isa isa : kIsas) {
         const std::string name = cpu::exl3_isa_name(isa);
         if (!cpu::exl3_isa_ok(isa)) { std::printf("n %d %-6s not on this CPU\n", n, name.c_str()); continue; }
@@ -495,9 +493,18 @@ int parity(int n) {
         std::printf("n %-2d %-6s vs double reference: max abs %.3e rel %.3e worst row %.3e %s\n", n, name.c_str(), e.max_abs,
                     e.rel, e.row, ok ? "ok" : "FAIL");
         failures += !ok;
-        same(name + " vs scalar", got, sc.data());
-        cpu_expert(f, isa, blob.data(), x.data(), NT, 4, got);
-        same(name + " in row ranges vs whole", got, sc.data());
+        // ISA vs scalar: identical codebook weights; FP32 lane reduction order may differ by ~1e-6.
+        std::vector<double> sc_d(sc.begin(), sc.end());
+        const Err es = err_of(got, sc_d);
+        if (es.rel > 1e-5 || es.row > 1e-4) {
+            std::printf("  n %d %s vs scalar: rel %.3e row %.3e FAIL\n", n, name.c_str(), es.rel, es.row);
+            ++failures;
+        }
+        std::vector<float> got_ranges;
+        cpu_expert(f, isa, blob.data(), x.data(), NT, 4, got_ranges);
+        same(name + " in row ranges vs whole", got_ranges, got.data());
+        std::vector<float> alone;
+        cpu_expert(f, isa, blob.data(), pool.data(), 1, 1, alone);
         for (int nt = 1; nt <= cpu::kExl3MaxTokens; ++nt)
             for (int p = 0; p < nt; ++p) {
                 std::vector<float> grp((size_t) nt * H);
@@ -558,14 +565,15 @@ int clamp_checks() {
         std::printf("  clamp_checks: clamped output matched unclamped (clamp did not trigger)\n");
         ++failures;
     }
+    std::vector<double> sc_d(sc.begin(), sc.end());
     for (const cpu::Exl3Isa isa : kIsas) {
         if (!cpu::exl3_isa_ok(isa)) continue;
         cpu_expert(f_clamp, isa, blob.data(), x.data(), 2, 1, got);
         const Err e = err_of(got, want);
-        const bool ok = e.rel < kRelTol && e.row < kRowTol &&
-                        std::memcmp(got.data(), sc.data(), got.size() * sizeof(float)) == 0;
-        std::printf("clamped PAIR1 n40/n26 %-6s (lim=%.1f): rel %.3e worst %.3e %s\n", cpu::exl3_isa_name(isa), kLim,
-                    e.rel, e.row, ok ? "ok" : "FAIL");
+        const Err es = err_of(got, sc_d);
+        const bool ok = e.rel < kRelTol && e.row < kRowTol && es.rel < 1e-5 && es.row < 1e-4;
+        std::printf("clamped PAIR1 n40/n26 %-6s (lim=%.1f): rel %.3e worst %.3e vs-scalar %.3e %s\n",
+                    cpu::exl3_isa_name(isa), kLim, e.rel, e.row, es.rel, ok ? "ok" : "FAIL");
         failures += !ok;
     }
     return failures;

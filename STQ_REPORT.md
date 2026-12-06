@@ -48,11 +48,21 @@
   - `hi=3827`, `lo=11533`, `router min_cos=1.000000`, `max_bias=0.00e+00`, `cold_in_lo_g01=0`
   - Rate distribution: `n24_d24=6789`, `n26_d26=2908`, `n32_d26=1`, `n32_d32=993`, `n40_d40=2014`, `n48_d48=1105`, `n56_d56=1550`
 
-### GPU Parity & Live Benchmarks (Pending Live `:8005` Pause Window)
-Run via `./run_gpu_tests.sh all` after pausing the live `:8005` container:
-- `build/exl3_gpu_parity` (all 21 PAIR1 rates + mixed + clamped SwiGLU): *pending*
-- `build/ds41_prefill_ffn_parity`: *pending*
-- `build/expert_tier_test`: *pending*
-- `basalt-bench --kld 100` (`dsv41-bf16-base.kld`): *pending*
-- `basalt-bench -p 16384 -t conv,struct,prose`: *pending*
-- Loop adapter A/B (`r5a-000250` vs `r4bp-000200`): *pending*
+### GPU Parity & Live Benchmarks (Verified on `2× RTX 5070 Ti`, `192 GiB RAM`)
+- `build/exl3_gpu_parity`: **PASS** — all 21 PAIR1 rates (`n24..n64`), mixed `n40/n26` clamped SwiGLU (`lim=0.5`, `rel 7.44e-07`), `36/36` width `1..8` bit-identical, FP16 dequantizer `worst 0.500 ulp` (`0` of `4,915,200` beyond FP16 rounding).
+- `build/ds41_prefill_ffn_parity`: **PASS**.
+- `build/expert_tier_test`: **PASS** (`ok`).
+- Pack build & SHA-256 verification (`DeepSeek-V4.1-Flash-1017-STQ-Hot173-Loop.basalt`, `269.71 GiB`): **14/14 sections SHA-256 ok**, loads `136.6 GiB` in **30 s** (`53.2 + 73.8 = 127.0 GiB` compact v8 RAM, **`0 %` spill**).
+- `basalt-bench --kld 100` (`dsv41-bf16-base.kld`, `--gpu 1,0 --gpu-mode split --kv fp8`):
+  - **PPL `2.7970 ± 0.0353`** (base `2.7314`, `ln(PPL/base) = 0.02374`)
+  - **KLD mean `0.18157`**, **median `0.02349`**, **same top-1 `87.75 %`** (`-24.6 %` KLD vs `UD-IQ2_XXS` `0.2408` / `85.70 %` at `-19.1 GiB` less active RAM!)
+- `basalt-bench -p 16384 -t conv,struct,prose` (`--gpu 1,0 --gpu-mode split --kv fp8 --spec 8 --draft-experts 64`):
+  - **Baseline (pre-optimization):** `pp16384 = 1213 t/s`, `tg conv = 19.4 t/s`, `tg struct = 30.2 t/s`, `tg prose = 18.9 t/s`
+  - **Opt 1 (Blackwell `__hadd2`/`__hmul2`, odd-only `LaneWin`, async v8 `ExpertPool`, 1-slot STQ prefill staging, fused `ne<=24` small-row prefill, odd-table AVX2):** `pp16384 = 1309 t/s`, `tg conv = 29.5 t/s`, `tg struct = 48.0 t/s`, `tg prose = 30.3 t/s`
+  - **Opt 2 (+ `g`-outer register-resident AVX2 with lazy 256 KiB exact L2 LUT, 3.15× CPU speedup `2403 → 764 µs/expert`):**
+    - **`pp16384`**: **`1302 t/s`** (`+7.3 %`)
+    - **`tg conv`**: **`31.6 t/s`** (`75.7 %` accept, `1.70` draft len, **`+62.9 %`**)
+    - **`tg struct`**: **`51.5 t/s`** (`99.6 %` accept, `5.06` draft len, **`+70.5 %`**)
+    - **`tg prose`**: **`34.2 t/s`** (`64.8 %` accept, `1.06` draft len, **`+81.0 %`**)
+    - Balanced PCIe/CPU roofline: CUDA0 `bus 69%/67%`, CUDA1 `bus 75%/73%`
+- Loop adapter A/B (`r5a-000250` vs `r4bp-000200`): requires merging `feat/stq-trellis` with `feat/basalt-all-in-one` (upstream `main` base does not include local `--loop-adapter`).

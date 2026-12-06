@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/core/device.hpp"
@@ -1157,32 +1158,36 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
-// v8: a layer whose experts have types of their own.  The experts are grouped by their format; earlier groups finish
-// synchronously and the last group stays active asynchronously so it overlaps the GPU kernels until finish_cpu().
+// v8: a layer whose experts have types of their own.  Experts that share the same activation format and kernel family
+// (e.g. all PAIR1 bitrates on an STQ layer) run together in ONE asynchronous pool batch via per-job `ExpertJobMulti::fmt`,
+// eliminating synchronous host waits between bitrates so CPU work fully overlaps GPU execution.
 void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                                    float* rows, bool reading) {
     const size_t n_embd = (size_t) s_.n_embd;
     const size_t base = (size_t) layer * (size_t) n_expert_;
     bool done[kMaxK] = {};
     cpu_batch_active_ = false;
+    auto is_exl3_fam = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
     for (int i0 = 0; i0 < lk.k; ++i0) {
         if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.dropped[i0] || lk.reading[i0] != reading) continue;
-        // Finish any previously started async group before reusing act_ and cpu_jobs_.
+        // Only if a layer genuinely mixes incompatible activation formats (e.g. GGUF + STQ) do we finish the previous batch.
         if (cpu_batch_active_) {
             cpu_batch_active_ = false;
             pool_->finish_split_multi_native();
         }
         const kernels::cpu::NativeFmt& f = fmt_at_[base + (size_t) lk.experts[i0]];
+        const bool fam0 = is_exl3_fam(f.gu_type);
         bool quantized[kMaxRows] = {};
         int n = 0;
         for (int i = i0; i < lk.k; ++i) {
             if (done[i] || lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
             const kernels::cpu::NativeFmt& fi = fmt_at_[base + (size_t) lk.experts[i]];
-            if (fi.gu_type != f.gu_type || fi.d_type != f.d_type || fi.up_type != f.up_type) continue;
+            if (fi.gu_act != f.gu_act || is_exl3_fam(fi.gu_type) != fam0) continue;
             done[i] = true;
             if (start == nullptr) {
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];
+                cpu_jobs_[n].fmt = &fi;
                 cpu_jobs_[n].nt = 1;
                 cpu_jobs_[n].nact[0] = act_;
                 cpu_jobs_[n].out[0] = rows + (size_t) i * n_embd;
@@ -1194,6 +1199,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
                     if (n == kMaxJobs) break;
                     cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                     cpu_jobs_[n].blob = lk.host[i];
+                    cpu_jobs_[n].fmt = &fi;
                     ++n;
                 }
                 kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];

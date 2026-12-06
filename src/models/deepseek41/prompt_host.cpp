@@ -41,7 +41,13 @@ PromptHost::~PromptHost() {
 bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
-    for (const ExpertLayer& e : m.pack().experts) slot = std::max<size_t>(slot, (size_t) staged_stride(e));
+    bool all_stq = !m.pack().experts.empty();
+    for (const ExpertLayer& e : m.pack().experts) {
+        slot = std::max<size_t>(slot, (size_t) staged_stride(e));
+        const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
+        all_stq = all_stq && is_stq;
+    }
+    const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
     share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
@@ -54,8 +60,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     ring_pieces = pieces;
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
-              pin(stage[0], (size_t) prefillp::kStageExperts * slot, kPortable) &&
-              pin(stage[1], (size_t) prefillp::kStageExperts * slot, kPortable) &&
+              pin(stage[0], stage_cap * slot, kPortable) &&
+              pin(stage[1], stage_cap * slot, kPortable) &&
               pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
