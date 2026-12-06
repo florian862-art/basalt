@@ -3804,12 +3804,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
-        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f) {
-            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, clamp or softcap", L.gu_type);
+        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate or softcap", L.gu_type);
             std::exit(1);
         }
         exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
-                            (const float*) x_q8_1, scratch, out, stream, grid_groups);
+                            (const float*) x_q8_1, scratch, out, stream, grid_groups, L.swiglu_limit);
         return;
     }
     if (L.gelu)
@@ -3830,6 +3830,11 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                                    void* scratch, float* out, void* stream, int64_t grid_groups) {
+    if (exl3_family(L.gu_type)) {
+        exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                            (const float*) x_q8_1, scratch, out, stream, grid_groups, swiglu_limit);
+        return;
+    }
     grouped_impl<Act::Clamp>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
                              out, stream, grid_groups, swiglu_limit);
 }

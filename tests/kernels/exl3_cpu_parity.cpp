@@ -332,7 +332,8 @@ int fmt_checks() {
     auto refuses = [&](const char* what, bool refused) {
         if (!refused) { std::printf("  native_fmt accepted %s\n", what); ++failures; }
     };
-    refuses("a SwiGLU limit", !cpu::native_fmt(t, t, H, FF, f, err, 7.f));
+    const bool clamp_ok = cpu::native_fmt(t, t, H, FF, f, err, 7.f) && f.swiglu_limit == 7.f;
+    if (!clamp_ok) { std::printf("  native_fmt refused SwiGLU limit: %s\n", err.c_str()); ++failures; }
     refuses("mixed gate/up types", !cpu::native_fmt(t, t, H, FF, f, err, 0.f, t + 2));
     refuses("an EXL3 gate with a ggml down", !cpu::native_fmt(t, 8, H, FF, f, err));
     refuses("a width that is not whole blocks", !cpu::native_fmt(t, t, H + 64, FF, f, err));

@@ -417,7 +417,12 @@ int fmt_checks() {
     auto refuses = [&](const char* what, bool refused) {
         if (!refused) { std::printf("  native_fmt accepted %s\n", what); ++failures; }
     };
-    refuses("a SwiGLU limit", !cpu::native_fmt(t, t, H, FF, f, err, 7.f));
+    const bool clamp_ok = cpu::native_fmt(t, t, H, FF, f, err, 10.f) && f.swiglu_limit == 10.f;
+    if (!clamp_ok) { std::printf("  native_fmt refused SwiGLU limit: %s\n", err.c_str()); ++failures; }
+    // DeepSeek-V4.1 geometry (5120 x 2304) with clamped SwiGLU must be accepted
+    const bool ds_ok = cpu::native_fmt(t, t, 5120, 2304, f, err, 10.f) && f.swiglu_limit == 10.f &&
+                       f.act_bytes == 5120 * 4 && f.h_bytes == 2304 * 4;
+    if (!ds_ok) { std::printf("  native_fmt refused 5120x2304 clamped PAIR1: %s\n", err.c_str()); ++failures; }
     refuses("mixed gate/up types", !cpu::native_fmt(t, t, H, FF, f, err, 0.f, t + 1));
     refuses("a PAIR1 gate with a ggml down", !cpu::native_fmt(t, 8, H, FF, f, err));
     refuses("a PAIR1 gate with an EXL3 down", !cpu::native_fmt(t, cpu::kExl3TypeBase + 4, H, FF, f, err));
@@ -509,6 +514,63 @@ int parity(int n) {
     return failures;
 }
 
+// Clamped SwiGLU on PAIR1 (DeepSeek-V4.1 uses limit = 10.0f; test tight limit = 0.5f so clamping actually triggers)
+int clamp_checks() {
+    const int t40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
+    const int t26 = cpu::kStqPairTypeBase + (26 - 24) / 2;
+    constexpr float kLim = 0.5f;
+    cpu::NativeFmt f_clamp, f_plain;
+    std::string err;
+    if (!cpu::native_fmt(t40, t26, H, FF, f_clamp, err, kLim) || !cpu::native_fmt(t40, t26, H, FF, f_plain, err, 0.f)) {
+        std::printf("clamp_checks: native_fmt failed: %s\n", err.c_str());
+        return 1;
+    }
+    int failures = 0;
+    std::mt19937 rng(999);
+    std::vector<uint8_t> blob(f_clamp.bytes);
+    random_blob(f_clamp, blob.data(), rng);
+    std::vector<float> x;
+    inputs(x, 2, rng);
+    for (float& v : x) v *= 4.0f;   // push gate/up values well past +-0.5 so clamping must trigger
+
+    std::vector<float> g((size_t) H * FF), u((size_t) H * FF), d((size_t) H * FF);
+    cpu::stq_dequant_inner(f_clamp.gu_type, blob.data(), H, FF, g.data());
+    cpu::stq_dequant_inner(f_clamp.gu_type, blob.data() + f_clamp.up_off, H, FF, u.data());
+    cpu::stq_dequant_inner(f_clamp.d_type, blob.data() + f_clamp.down_off, FF, H, d.data());
+    const uint8_t* v = blob.data() + f_clamp.bytes - f_clamp.tail;
+    std::vector<double> want((size_t) 2 * H);
+    for (int t = 0; t < 2; ++t) {
+        std::vector<double> xd(x.begin() + (size_t) t * H, x.begin() + (size_t) (t + 1) * H), gg((size_t) FF),
+            uu((size_t) FF), hh((size_t) FF);
+        matrix_d(g, v, v + 2 * H, H, FF, xd.data(), gg.data());
+        matrix_d(u, v + 2 * (H + FF), v + 2 * (2 * H + FF), H, FF, xd.data(), uu.data());
+        for (int r = 0; r < FF; ++r) {
+            const double gc = std::min(gg[(size_t) r], (double) kLim);
+            const double uc = std::max(std::min(uu[(size_t) r], (double) kLim), -(double) kLim);
+            hh[(size_t) r] = gc / (1.0 + std::exp(-gc)) * uc;
+        }
+        matrix_d(d, v + 4 * (H + FF), v + 4 * (H + FF) + 2 * FF, FF, H, hh.data(), want.data() + (size_t) t * H);
+    }
+    std::vector<float> sc, plain, got;
+    cpu_expert(f_clamp, cpu::Exl3Isa::scalar, blob.data(), x.data(), 2, 1, sc);
+    cpu_expert(f_plain, cpu::Exl3Isa::scalar, blob.data(), x.data(), 2, 1, plain);
+    if (std::memcmp(sc.data(), plain.data(), sc.size() * sizeof(float)) == 0) {
+        std::printf("  clamp_checks: clamped output matched unclamped (clamp did not trigger)\n");
+        ++failures;
+    }
+    for (const cpu::Exl3Isa isa : kIsas) {
+        if (!cpu::exl3_isa_ok(isa)) continue;
+        cpu_expert(f_clamp, isa, blob.data(), x.data(), 2, 1, got);
+        const Err e = err_of(got, want);
+        const bool ok = e.rel < kRelTol && e.row < kRowTol &&
+                        std::memcmp(got.data(), sc.data(), got.size() * sizeof(float)) == 0;
+        std::printf("clamped PAIR1 n40/n26 %-6s (lim=%.1f): rel %.3e worst %.3e %s\n", cpu::exl3_isa_name(isa), kLim,
+                    e.rel, e.row, ok ? "ok" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -535,7 +597,7 @@ int main(int argc, char** argv) {
                 }
         return 0;
     }
-    int failures = fixture_checks() + dequant_checks() + fmt_checks();
+    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks();
     for (const Rate& r : kPairRates) failures += parity(r.n);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;

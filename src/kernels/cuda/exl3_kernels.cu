@@ -295,20 +295,25 @@ __global__ void __launch_bounds__(kHad) exl3_in_kernel(const unsigned long long*
 }
 
 // h[e] = H (suh_d * silu(g) * u), split,  g = H (gate inner) * svh_g,  u = H (up inner) * svh_u.
-// Grid (n_ff / 128, cap).
+// Grid (n_ff / 128, cap).  When swiglu_limit > 0: g capped at limit, u clamped to [-limit, limit].
 __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,
                                                const unsigned long long* __restrict__ grp_ptr,
                                                const int32_t* __restrict__ grp_start,
                                                const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
-                                               ActRef ha, size_t vec_off, int n_embd, int n_ff, long long cap) {
+                                               ActRef ha, size_t vec_off, int n_embd, int n_ff, long long cap,
+                                               float swiglu_limit) {
     pdl_launch_dependents();
     pdl_wait();
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     const int i = bx * kHad + tx;
     const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
-    const float gv = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
-    const float uv = fwht128(gu[((size_t) cap + e) * n_ff + i], sm, tx) * __half2float(vec[2 * n_embd + n_ff + i]);
+    float gv = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
+    float uv = fwht128(gu[((size_t) cap + e) * n_ff + i], sm, tx) * __half2float(vec[2 * n_embd + n_ff + i]);
+    if (swiglu_limit > 0.f) {
+        gv = fminf(gv, swiglu_limit);
+        uv = fmaxf(fminf(uv, swiglu_limit), -swiglu_limit);
+    }
     const float h = (gv / (1.f + expf(-gv))) * uv;
     split128(fwht128(h * __half2float(vec[2 * (n_embd + n_ff) + i]), sm, tx), smax, ha, (size_t) e, n_ff, bx, tx);
 }
@@ -316,11 +321,12 @@ __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigne
 __global__ void __launch_bounds__(kHad) exl3_mid_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
-                                                        ActRef ha, size_t vec_off, int n_embd, int n_ff, long long cap) {
+                                                        ActRef ha, size_t vec_off, int n_embd, int n_ff, long long cap,
+                                                        float swiglu_limit) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_mid_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, gu, ha,
-                   vec_off, n_embd, n_ff, cap);
+                   vec_off, n_embd, n_ff, cap, swiglu_limit);
 }
 
 // out[dst[e]] = H (down inner) * svh_d.  Grid (n_embd / 128, cap).
@@ -797,7 +803,7 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
 void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                         int64_t grid_groups) {
+                         int64_t grid_groups, float swiglu_limit) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (!exl3_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff)) {
         basalt::log::error("basalt", "exl3_expert_grouped: types %d / %d at %lld x %lld", L.gu_type, L.d_type,
@@ -839,7 +845,7 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, vec_off, ne, nf, (long long) cap_entries);
+               (const float*) gu, ha, vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
     if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);

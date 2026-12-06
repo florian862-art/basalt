@@ -209,10 +209,6 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
             err = "native experts: an EXL3 layer needs EXL3 gate, up and down of one gate/up type";
             return false;
         }
-        if (swiglu_limit > 0.f) {   // the EXL3 gate/up kernel has the plain SwiGLU built in
-            err = "native experts: the EXL3 types take no SwiGLU limit";
-            return false;
-        }
         if (n_embd <= 0 || n_ff <= 0) {
             err = "native experts: EXL3 expert geometry " + std::to_string(n_embd) + " x " + std::to_string(n_ff) +
                   " is empty";
@@ -232,7 +228,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.gu_act = f.d_act = kNativeActF32;
         f.n_embd = n_embd;
         f.n_ff = f.n_ffk = n_ff;
-        f.swiglu_limit = 0.f;
+        f.swiglu_limit = swiglu_limit > 0.f ? swiglu_limit : 0.f;
         f.gate_softcap = f.up_softcap = 0.f;
         f.gu_row = pair ? stq_pair_matrix_bytes(gu_type, n_embd, 1) : exl3_matrix_bytes(gu_type, n_embd, 1);
         f.up_row = f.gu_row;

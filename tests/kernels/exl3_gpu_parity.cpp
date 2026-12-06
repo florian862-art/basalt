@@ -525,6 +525,66 @@ void gpu_bench_pair(int n, int groups, int per, cudaStream_t s) {
     gpu_bench_fmt(f, pair_lab(n), groups, per, s);
 }
 
+// Clamped SwiGLU on PAIR1 GPU grouped kernel (`native_expert_grouped_clamped`) against double reference.
+int pair_clamped_gpu_check(cudaStream_t s) {
+    cpu::NativeFmt f;
+    std::string err;
+    constexpr float kLim = 0.5f;
+    if (!cpu::native_fmt(pair_type(40), pair_type(26), H, FF, f, err, kLim)) {
+        std::printf("pair_clamped_gpu_check: %s\n", err.c_str());
+        return 1;
+    }
+    std::mt19937 rng(777);
+    std::vector<uint8_t> blob(f.bytes);
+    random_blob(f, blob.data(), rng);
+    std::vector<float> x;
+    inputs(x, 2, rng);
+    for (float& v : x) v *= 4.0f;   // push gate/up past +-0.5
+
+    // double reference with clamping
+    std::vector<float> g((size_t) H * FF), u((size_t) H * FF), d((size_t) H * FF);
+    cpu::stq_dequant_inner(f.gu_type, blob.data(), H, FF, g.data());
+    cpu::stq_dequant_inner(f.gu_type, blob.data() + f.up_off, H, FF, u.data());
+    cpu::stq_dequant_inner(f.d_type, blob.data() + f.down_off, FF, H, d.data());
+    const uint8_t* v = blob.data() + f.bytes - f.tail;
+    std::vector<double> want((size_t) 2 * H);
+    for (int t = 0; t < 2; ++t) {
+        std::vector<double> xd(x.begin() + (size_t) t * H, x.begin() + (size_t) (t + 1) * H), gg((size_t) FF),
+            uu((size_t) FF), hh((size_t) FF);
+        matrix_d(g, v, v + 2 * H, H, FF, xd.data(), gg.data());
+        matrix_d(u, v + 2 * (H + FF), v + 2 * (2 * H + FF), H, FF, xd.data(), uu.data());
+        for (int r = 0; r < FF; ++r) {
+            const double gc = std::min(gg[(size_t) r], (double) kLim);
+            const double uc = std::max(std::min(uu[(size_t) r], (double) kLim), -(double) kLim);
+            hh[(size_t) r] = gc / (1.0 + std::exp(-gc)) * uc;
+        }
+        matrix_d(d, v + 4 * (H + FF), v + 4 * (H + FF) + 2 * FF, FF, H, hh.data(), want.data() + (size_t) t * H);
+    }
+
+    Gpu gpu(f, 1, 2, 2);
+    CK(cudaMemcpy(gpu.blobs, blob.data(), f.bytes, cudaMemcpyHostToDevice));
+    const Plan pl{{0, {0, 1}}};
+    gpu.plan(pl);
+    CK(cudaMemcpy(gpu.x, x.data(), (size_t) 2 * H * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemset(gpu.out, 0, (size_t) 2 * H * 4));
+    k::native_expert_act_rows(f, gpu.x, 2, gpu.act, s);
+    k::native_expert_grouped_clamped(gpu.L, kLim, gpu.ptr, gpu.start, gpu.count, gpu.dst, gpu.tok, 1, 2, gpu.act,
+                                     gpu.scr, gpu.out, s);
+    std::vector<float> got((size_t) 2 * H);
+    CK(cudaMemcpyAsync(got.data(), gpu.out, got.size() * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaStreamSynchronize(s));
+
+    // also verify unclamped differs
+    std::vector<float> plain;
+    gpu.run(pl, x.data(), 2, plain, 0, s);
+    const Err e = err_of(got, want);
+    const bool diff = std::memcmp(got.data(), plain.data(), got.size() * 4) != 0;
+    const bool ok = err_ok(e) && diff;
+    std::printf("PAIR1 n40/n26 gpu clamped (lim=%.1f) vs double: max abs %.3e rel %.3e element rel %.3e %s\n", kLim,
+                e.max_abs, e.rel, e.max_rel, ok ? "ok" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -542,6 +602,7 @@ int main(int argc, char** argv) {
     }
     int failures = reference_checks();
     failures += pair_reference_checks();
+    failures += pair_clamped_gpu_check(s);
     for (const int k2 : kRates) failures += gpu_parity(k2, k2, s);
     // gate/up and down at different bitrates (a down matrix decoded at the gate's rate would be wrong)
     for (const auto& [gk, dk] : {std::pair<int, int>{6, 7}, {7, 6}, {3, 8}, {8, 3}, {4, 10}, {14, 2}, {5, 12}})
