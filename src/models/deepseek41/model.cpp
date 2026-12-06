@@ -277,6 +277,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
+    s.lend_segment = 128ull << 20;   // 128 MiB VMM segments so short/medium prompts keep the hottest copies in VRAM
     if (loop_active() && card == head_card() && loop_adapter_->passes() >= 2) {
         const int cs = loop_adapter_->core_start(), ce = loop_adapter_->core_end();
         const float w_core = (float) loop_adapter_->passes();
@@ -287,9 +288,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
-    // Non-evicting PCIe fetch scratch: cold RAM misses stage into scratch without evicting hot resident VRAM experts,
-    // allowing kAdmitMargin / kVictimHalfLife to govern permanent slot promotions.
-    s.fetch_scratch = 20;
+    // A/B test: fetch_scratch = 0 (r15 immediate-promotion behavior + zero scratch VRAM overhead).
+    s.fetch_scratch = 0;
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
@@ -341,7 +341,7 @@ uint64_t DsModel::split_peer_reserve_bytes(int card) const {
            core::PeerExperts::device_overhead_bytes(pack_.geo.n_embd, pack_.geo.n_ff_exp, need_exl3) + (4ull << 20);
 }
 
-prefillp::Dims DsModel::prompt_dims() const {
+prefillp::Dims DsModel::prompt_dims(int card) const {
     const Geometry& g = pack_.geo;
     prefillp::Dims d;
     d.n_embd = g.n_embd;
@@ -362,7 +362,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
-    if (loop_active()) {
+    if (loop_active() && (card < 0 || card == head_card())) {
         const uint64_t n = (uint64_t) g.n_embd;
         const bool need_prev = loop_adapter_->cd_active();
         // anchor [4, n], optional LoopCD prev [4, n], anchor pre_lag [hc_coef]; entry_apply runs in 1024-token sub-chunks
@@ -832,7 +832,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
         const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin +
+                              prefillp::chunk_bytes(prompt_dims(c), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin +
                               split_peer_reserve_bytes(c);
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
