@@ -1168,8 +1168,15 @@ protected:
         }
         return true;
     }
+    void set_split_fetch_peer(int card, bool on) {
+        if (!split_ || card < 0 || card >= nc_) return;
+        std::string ignored;
+        if (core::ExpertTier* t = op_[(size_t) card] ? op_[(size_t) card]->expert_tier(ignored) : nullptr)
+            t->set_split_fetch_peer_enabled(on);
+    }
     bool batch_forward(const model::BatchView& v, std::string& err) override {
         err_.clear();
+        for (int c = 0; c < nc_; ++c) set_split_fetch_peer(c, true);
         LossyWindow lossy(*this);
         if (batch_layers(v)) return true;
         err = err_.empty() ? "deepseek41: the batch window failed" : err_;
@@ -1177,6 +1184,7 @@ protected:
     }
     bool batch_forward_stage0(const model::BatchView& v, std::string& err) override {
         err_.clear();
+        set_split_fetch_peer(0, false);
         LossyWindow lossy(*this, 0, 1);
         if (batch_layers_stage0(v)) return true;
         err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
@@ -1184,6 +1192,7 @@ protected:
     }
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override {
         err_.clear();
+        set_split_fetch_peer(head_, false);
         LossyWindow lossy(*this, head_, head_ + 1);
         if (batch_layers_stage1(v)) return true;
         err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
@@ -1887,6 +1896,7 @@ private:
 
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
         err_.clear();
+        for (int c = 0; c < nc_; ++c) set_split_fetch_peer(c, true);
         bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
         if (ok && drafter_) {
             feat_pos0_ = pos;

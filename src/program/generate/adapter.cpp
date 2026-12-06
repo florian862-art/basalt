@@ -469,6 +469,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.loop_adapter = o.loop_adapter;
         lreq.loop_passes = o.loop_passes;
         lreq.loop_cd_omega = o.loop_cd_omega;
+        lreq.split_peer_fetch = o.split_peer_fetch;
         if (!o.loop_adapter.empty()) {
             int32_t te_id = -1;
             {
