@@ -4,6 +4,7 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -440,7 +441,7 @@ int main() {
     }
     // v8 per-expert compact RAM packing beside GPU homes (homes_.main > 0, homes_.file == 0: e.g. 128 GiB workstation + 64 GiB VRAM)
     {
-        constexpr int kQ6K = 14, kV8Layers = 2, kV8Homes = 12;
+        constexpr int kQ6K = 14, kV8Layers = 8, kV8Homes = 12;
         const kernels::NativeExpertLayout L_hi = kernels::native_expert_layout(kQ6K, kQ6K, kDim, kDim);
         const kernels::NativeExpertLayout L_lo = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
         CHECK(L_hi.bytes > L_lo.bytes);
@@ -557,6 +558,125 @@ int main() {
                 }
                 std::printf("expert_tier_test: v8 compact RAM beside GPU homes ok (ram_bytes=%llu == expected=%llu)\n",
                             (unsigned long long) tier.ram_bytes(), (unsigned long long) expected_cold_bytes);
+            }
+            // v8 copies-only 2-class VRAM cache (small + big slots), byte-aware fetch_impl, and capacity-safe lend/reclaim
+            {
+                core::ExpertTierSpec s2;
+                s2.area = "basalt test";
+                s2.name = "test-v8-tiered";
+                s2.n_layers = kV8Layers;
+                s2.n_expert = kExperts;
+                s2.top_k = 4;
+                s2.n_embd = kDim;
+                s2.n_ff = kDim;
+                s2.layers = v8_layers;
+                s2.path = v8_path;
+                s2.fd = v8_fd;
+                s2.range = core::FileRange(v8_path, 0, v8_data.size());
+                s2.diag_tier_ram = kExperts;   // all experts pinned in RAM -> copies-only (homes_.main == 0)
+                s2.diag_tier_vram = 24;
+                s2.fetch_scratch = 4;
+                s2.admit_margin = 2;
+                s2.victim_half_life = 64;
+                s2.lend_segment = 2ull << 20;
+                core::ExpertTier tier2(s2);
+                core::LoadPlan plan2;
+                core::ExpertTier::Reserve res2;
+                bool ok2 = tier2.open(res2, h_rows, plan2, err);
+                if (ok2) {
+                    core::Loader loader2;
+                    ok2 = loader2.run(plan2, err) && tier2.attach(err);
+                }
+                if (!ok2) std::fprintf(stderr, "v8 tiered copies: %s\n", err.c_str());
+                CHECK(ok2);
+                if (ok2) {
+                    const uint64_t uniform_vram = (uint64_t) kV8Layers * 24ull * ((L_hi.bytes + 255) / 256 * 256);
+                    const uint64_t actual_vram = tier2.slots_by_card()[0].bytes;
+                    // 2-class sizing saves VRAM compared to uniform max_blob slots (19 big + 5 small per layer)
+                    CHECK(actual_vram < uniform_vram);
+                    auto check_all_vram_bytes = [&]() {
+                        std::vector<uint8_t> buf(L_hi.bytes);
+                        for (int l = 0; l < kV8Layers; ++l) {
+                            const auto& ly = v8_layers[(size_t) l];
+                            for (int e = 0; e < kExperts; ++e) {
+                                const core::ExpertTier::Source src = tier2.locate(l, e);
+                                if (!src.dev) continue;
+                                const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                const uint8_t* want = v8_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            }
+                        }
+                    };
+                    check_all_vram_bytes();
+                    // Verify byte-aware PCIe fetch prefers smaller cold scratch misses over bigger ones at equal nt:
+                    // first evict/heat slots so cold misses do not earn permanent slots, then mix 2 big + 2 small misses.
+                    for (int t = 0; t < 120; ++t) {
+                        tier2.begin_token(1);
+                        for (int l = 0; l < kV8Layers; ++l) {
+                            int32_t ids[4] = {(t * 5 + 0) % kExperts, (t * 5 + 13) % kExperts,
+                                              (t * 5 + 27) % kExperts, (t * 5 + 41) % kExperts};
+                            core::ExpertTier::Lookup lk;
+                            CHECK(tier2.lookup(l, ids, 4, lk, err));
+                            if (tier2.fetch(l, lk) > 0) {
+                                tier2.await_fetch(nullptr);
+                                tier2.release_fetch(nullptr);
+                            }
+                            tier2.promote(l, lk);
+                            tier2.mark_gap(nullptr);
+                            tier2.pump(l, 4);
+                        }
+                    }
+                    tier2.settle();
+                    check_all_vram_bytes();
+                    // Check byte-aware fetch ordering on layer 0: pick 2 resident-free big (<16) and 2 small (>=16) if available
+                    {
+                        std::vector<int32_t> big_miss, small_miss;
+                        for (int e = 0; e < kExperts; ++e) {
+                            if (tier2.locate(0, e).dev) continue;
+                            if (e < 16 && big_miss.size() < 2) big_miss.push_back(e);
+                            else if (e >= 16 && small_miss.size() < 2) small_miss.push_back(e);
+                        }
+                        if (big_miss.size() == 2 && small_miss.size() == 2) {
+                            tier2.begin_token(1);
+                            int32_t ids[4] = {big_miss[0], small_miss[0], big_miss[1], small_miss[1]};
+                            core::ExpertTier::Lookup lk;
+                            CHECK(tier2.lookup(0, ids, 4, lk, err));
+                            const int n_f = tier2.fetch(0, lk);
+                            if (n_f > 0 && n_f < 4) {
+                                // Every fetched cold scratch miss should come from smaller blobs before bigger ones
+                                // unless a big expert earned a permanent VRAM slot.
+                                int small_fetched = (int) lk.fetched[1] + (int) lk.fetched[3];
+                                CHECK(small_fetched > 0);
+                            }
+                            if (n_f > 0) {
+                                tier2.await_fetch(nullptr);
+                                tier2.release_fetch(nullptr);
+                            }
+                            tier2.settle();
+                        }
+                    }
+                    // Verify capacity-safe lend() / keep_hottest() + reclaim(), and full lend_all() + tiered reclaim()
+                    if (core::vmm::supported()) {
+                        size_t fb = 0, tb = 0;
+                        core::gpu_mem_info(&fb, &tb);
+                        if (tier2.lend(fb + (actual_vram / 3))) {
+                            check_all_vram_bytes();
+                            CHECK(tier2.reclaim(err, /*restore_lent=*/true));
+                            tier2.settle();
+                            check_all_vram_bytes();
+                        }
+                    }
+                    const int64_t slots_before = tier2.slots();
+                    tier2.lend_all();
+                    CHECK(tier2.slots() == 0);
+                    CHECK(tier2.reclaim(err, /*restore_lent=*/true));
+                    tier2.settle();
+                    CHECK(tier2.slots() == slots_before);
+                    check_all_vram_bytes();
+                    std::printf("expert_tier_test: v8 2-class VRAM cache ok (vram=%llu < uniform=%llu)\n",
+                                (unsigned long long) actual_vram, (unsigned long long) uniform_vram);
+                }
             }
             cudaFreeHost(h_rows);
             platform::close_fd(v8_fd);

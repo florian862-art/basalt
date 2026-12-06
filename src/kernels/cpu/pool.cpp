@@ -694,8 +694,19 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
     mjobs_ = jobs;
     nfmt_ = &f;
+    bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
+                    exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
+    bool any_stq = stq_pair_supported(f.gu_type) || stq_pair_supported(f.d_type);
+    for (int e = 0; (!any_exl3 || !any_stq) && e < nb; ++e)
+        if (jobs[e].fmt) {
+            any_exl3 = any_exl3 || exl3_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->gu_type) ||
+                       exl3_supported(jobs[e].fmt->d_type) || stq_pair_supported(jobs[e].fmt->d_type);
+            any_stq = any_stq || stq_pair_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->d_type);
+        }
     const int threads = active_.load(std::memory_order_relaxed) + 1;
-    const int tpt = cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2;
+    // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
+    // chunks and E-core stragglers do not stall the per-layer barrier.
+    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -704,16 +715,11 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
-    if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
-        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, (int) f.n_ff / 16));
+    if (any_exl3) {
+        const int gu_gran = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
+        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, (int) f.n_ff / gu_gran));
         fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, (int) f.n_embd / kExl3Had));
     }
-    bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
-                    exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
-    for (int e = 0; !any_exl3 && e < nb; ++e)
-        if (jobs[e].fmt)
-            any_exl3 = exl3_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->gu_type) ||
-                       exl3_supported(jobs[e].fmt->d_type) || stq_pair_supported(jobs[e].fmt->d_type);
     if (any_exl3) {
         if ((int) exl3_buf_.size() < nb) {
             const size_t prev = exl3_buf_.size();

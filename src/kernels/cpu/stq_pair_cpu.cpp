@@ -175,6 +175,7 @@ Scratch& scratch() {
     return *s;
 }
 int up16(int r) { return (r + 15) / 16 * 16; }
+int up32(int r) { return (r + 31) / 32 * 32; }
 int up128(int r) { return (r + kExl3Had - 1) / kExl3Had * kExl3Had; }
 
 // one group of at most kExl3MaxTokens tokens, rows [r0, r1) already rounded
@@ -250,8 +251,15 @@ void stq_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const
 
 void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
                          const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1) {
-    r0 = up16(r0);
-    r1 = up16(r1);
+    // Pair-major PAIR1 tiles group two 16-row output bands; align pool slices to 32 rows when n_ff permits so
+    // every slice keeps 100% band pairing in stq_pair_avx2.
+    if (f.n_ff % 32 == 0) {
+        r0 = up32(r0);
+        r1 = up32(r1);
+    } else {
+        r0 = up16(r0);
+        r1 = up16(r1);
+    }
     if (r0 >= r1) return;
     const int ne = (int) f.n_embd;
     for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
