@@ -78,6 +78,21 @@ struct PeerArm {
     }
 };
 
+// Joins a scratch-only split-peer share on every way out (including early error returns) before JoinWord unwinds.
+struct PeerFinish {
+    core::PeerExperts* peer = nullptr;
+    ~PeerFinish() {
+        std::string e;
+        if (peer) (void) peer->finish(nullptr, e);
+    }
+    bool now(std::string& err) {
+        if (!peer) return true;
+        core::PeerExperts* p = peer;
+        peer = nullptr;
+        return p->finish(nullptr, err);
+    }
+};
+
 // A window's plan: the distinct experts of its rows, each with the rows it computes.
 struct WindowPlan {
     unsigned long long ptr[core::ExpertTier::kMaxK];
@@ -982,12 +997,13 @@ public:
         // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
         // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
         // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-        r.copies = m_.context_bytes(card_) + mod_room;
+        const uint64_t split_peer_b = m_.split_peer_reserve_bytes(card_);
+        r.copies = m_.context_bytes(card_) + mod_room + split_peer_b;
         // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
         // caches are small) the largest chunk the context allows
         const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                               prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
-        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room +
+        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + split_peer_b +
                   (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
         r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
         r.modules = mod_room;
@@ -1057,6 +1073,7 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        core::PeerExperts* speer = peer ? nullptr : tier_->split_fetch_peer();   // split-mode scratch-only partner helper
         if (per_expert && peer) {
             err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
             return false;
@@ -1115,6 +1132,7 @@ public:
             on_peer = on_peer || lk.peer[i];
         }
         core::JoinWord jw;
+        PeerFinish peer_join;
         CpuJoin join;
         if (cpu) {
             tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
@@ -1252,8 +1270,28 @@ public:
             }
             return true;
         };
+        const auto launch_speer_window = [&]() -> bool {
+            if (!speer || !on_peer) return true;
+            int32_t kind[kLookupK] = {};
+            for (int r = 0; r < T * K; ++r) kind[r] = lk.peer[uidx[r]] ? 3 : 0;
+            if (layer_is_exl3(el)) {
+                if (!speer->run_fetched_direct_v8_exl3(
+                        h_x_, T, K, h_ids_, kind,
+                        el.expert_gu_type.empty() ? nullptr : el.expert_gu_type.data(),
+                        el.expert_d_type.empty() ? nullptr : el.expert_d_type.data(),
+                        (int) el.expert_gu_type.size(), el.gu_type, el.d_type,
+                        g_.clamp_exp[(size_t) il], err))
+                    return false;
+            } else {
+                kernels::NativeExpertLayout limited = L;
+                limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+                if (!speer->run_fetched_direct(limited, h_x_, T, K, h_ids_, kind, err)) return false;
+            }
+            peer_join.peer = speer;
+            return true;
+        };
         if (per_expert) {
-            if (!dispatch_v8(false, ex_plan_)) {
+            if (!dispatch_v8(false, ex_plan_) || !launch_speer_window()) {
                 if (n_fetched) tier_->release_fetch(st);
                 return false;
             }
@@ -1286,6 +1324,7 @@ public:
             int entries = 0;
             const int nhits = make_plan(plan, false, entries);
             if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
+            if (!launch_speer_window()) return false;
             if (n_fetched) {
                 const int ng = make_plan(plan, true, entries);
                 tier_->await_fetch(st);
@@ -1317,6 +1356,7 @@ public:
         }
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
+        if (!peer_join.now(err)) return false;
         jw.raise();
         tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
         tier_->pump(-1, 2 + T);
@@ -1373,6 +1413,7 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        core::PeerExperts* speer = peer ? nullptr : tier_->split_fetch_peer();   // split-mode scratch-only partner helper
         if (per_expert && peer) {
             err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
             return false;
@@ -1407,6 +1448,7 @@ public:
             on_peer = on_peer || lk.peer[k];
         }
         core::JoinWord jw;
+        PeerFinish peer_join;
         CpuJoin join;
         if (cpu) {
             tier_->start_cpu(tl, h_x_, lk, h_rows_);
@@ -1585,6 +1627,24 @@ public:
         }
         // the second card's fetched experts run once their copies land, long after these launches
         if (peer && !peer->run_fetched(err)) return false;
+        if (speer && on_peer) {
+            int32_t kind[kLookupK] = {};
+            for (int k = 0; k < K; ++k) kind[k] = lk.peer[k] ? 3 : 0;
+            if (layer_is_exl3(el)) {
+                if (!speer->run_fetched_direct_v8_exl3(
+                        h_x_, 1, K, lk.experts, kind,
+                        el.expert_gu_type.empty() ? nullptr : el.expert_gu_type.data(),
+                        el.expert_d_type.empty() ? nullptr : el.expert_d_type.data(),
+                        (int) el.expert_gu_type.size(), el.gu_type, el.d_type,
+                        g_.clamp_exp[(size_t) il], err))
+                    return false;
+            } else {
+                kernels::NativeExpertLayout limited = L;
+                limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+                if (!speer->run_fetched_direct(limited, h_x_, 1, K, lk.experts, kind, err)) return false;
+            }
+            peer_join.peer = speer;
+        }
         // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
         // launch and the next layer's are off the path from the last rows to the sum
         RowPtrs rp{};
@@ -1607,6 +1667,7 @@ public:
         }
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
+        if (!peer_join.now(err)) return false;
         jw.raise();
         tier_->mark_gap(st);
         tier_->pump(-1, 3);

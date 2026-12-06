@@ -319,6 +319,13 @@ public:
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
+    /// Split-mode scratch-only fetch helper on an idle partner GPU (`peers_` empty): borrows the partner's PCIe link
+    /// for solo/non-pipelined decode misses without permanent peer homes. Disabled automatically during 2-stage split pipeline.
+    bool open_split_fetch_peer(int peer_device, int n_slots, std::string& err);
+    void set_split_fetch_peer_enabled(bool on) { split_peer_enabled_.store(on, std::memory_order_relaxed); }
+    core::PeerExperts* split_fetch_peer() const {
+        return peers_.empty() && split_peer_enabled_.load(std::memory_order_relaxed) ? split_peer_.get() : nullptr;
+    }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
@@ -542,6 +549,9 @@ private:
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
+    std::unique_ptr<core::PeerExperts> split_peer_; ///< split-mode scratch-only helper on the idle partner GPU
+    std::atomic<bool> split_peer_enabled_{true};    ///< false while 2-stage split pipeline runs both GPUs concurrently
+    double split_link0_ = 1.0, split_link1_ = 1.0;  ///< main vs partner PCIe link weights for split_peer_
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)

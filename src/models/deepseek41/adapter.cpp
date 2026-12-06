@@ -97,6 +97,7 @@ public:
         else if (a == "--loop-adapter") o.loop_adapter = args.next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(args.next("--loop-passes"));
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(args.next("--loop-cd-omega"), nullptr);
+        else if (a == "--split-peer-fetch") o.split_peer_fetch = std::atoi(args.next("--split-peer-fetch"));
         else return false;
         return true;
     }
@@ -120,6 +121,11 @@ public:
         }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
+            return 2;
+        }
+        if (o.split_peer_fetch < 0 || o.split_peer_fetch > 16) {
+            basalt::log::error("basalt deepseek41", "--split-peer-fetch %d: 0 (off, default) or 1..16 scratch slots",
+                               o.split_peer_fetch);
             return 2;
         }
         if (!o.loop_adapter.empty()) {

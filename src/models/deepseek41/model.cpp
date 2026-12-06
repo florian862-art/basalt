@@ -7,6 +7,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/model.hpp"
 
@@ -324,6 +325,27 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
 }
 
 bool DsModel::loop_active() const { return loop_adapter_ && loop_adapter_->active(); }
+
+uint64_t DsModel::split_peer_reserve_bytes(int card) const {
+    const int n_slots = split_peer_fetch_slots();
+    if (cards() != 2 || card_device(0) == card_device(1) || n_slots <= 0) return 0;
+    const int partner = 1 - card;
+    const int lo = tier_layers(partner) > 0 ? tier_lo(partner) : 0;
+    const int hi = tier_layers(partner) > 0 ? lo + tier_layers(partner) : (int) pack_.experts.size();
+    uint64_t max_blob = 0;
+    bool need_exl3 = false;
+    for (int l = lo; l < hi && l < (int) pack_.experts.size(); ++l) {
+        const ExpertLayer& el = pack_.experts[(size_t) l];
+        max_blob = std::max<uint64_t>(max_blob, el.blob_bytes);
+        if (kernels::cpu::exl3_supported(el.gu_type) || kernels::cpu::stq_pair_supported(el.gu_type)) need_exl3 = true;
+        for (int t : el.expert_gu_type)
+            if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) need_exl3 = true;
+    }
+    if (max_blob == 0) return 0;
+    const uint64_t stride = (max_blob + 255) / 256 * 256;
+    return (uint64_t) n_slots * stride +
+           core::PeerExperts::device_overhead_bytes(pack_.geo.n_embd, pack_.geo.n_ff_exp, need_exl3) + (4ull << 20);
+}
 
 prefillp::Dims DsModel::prompt_dims() const {
     const Geometry& g = pack_.geo;
@@ -840,8 +862,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
+                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin +
+                              split_peer_reserve_bytes(c);
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     if (r.ok()) r = sessions.front()->prepare();
@@ -870,6 +893,34 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+    }
+    const int split_slots = split_peer_fetch_slots();
+    if (cards() == 2 && card_device(0) != card_device(1) && split_slots > 0) {
+        auto exl3_type = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+        for (int c = 0; c < 2; ++c) {
+            if (!shared_tier_[(size_t) c].tier) continue;
+            bool supported = true;
+            for (int l = tier_lo(c); l < tier_lo(c) + tier_layers(c) && l < (int) pack_.experts.size(); ++l) {
+                const ExpertLayer& el = pack_.experts[(size_t) l];
+                if (!el.has_per_expert()) continue;
+                bool is_ex = exl3_type(el.gu_type);
+                for (int t : el.expert_gu_type) is_ex = is_ex || exl3_type(t);
+                if (!is_ex) { supported = false; break; }
+            }
+            if (!supported) {
+                basalt::log::warn("basalt deepseek41", "split decode peer-fetch skipped for card %d: non-EXL3 v8 layer", c);
+                continue;
+            }
+            core::OnDevice here(card_device(c));
+            const int peer_dev = card_device(1 - c);
+            std::string pe;
+            if (shared_tier_[(size_t) c].tier->open_split_fetch_peer(peer_dev, split_slots, pe)) {
+                basalt::log::info("basalt deepseek41", "split decode peer-fetch: card %d (GPU %d) -> partner GPU %d (%d scratch slots)",
+                                  c, card_device(c), peer_dev, split_slots);
+            } else {
+                basalt::log::warn("basalt deepseek41", "split decode peer-fetch disabled for card %d: %s", c, pe.c_str());
+            }
+        }
     }
     return {};
 }

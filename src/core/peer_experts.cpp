@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -146,8 +147,12 @@ namespace {
 
 size_t g_min_scratch = 0;
 
-size_t scratch_bytes(int64_t n_ff) {
-    return std::max<size_t>(g_min_scratch, basalt::kernels::native_expert_scratch_bytes(g_cap, n_ff));
+size_t scratch_bytes(int64_t n_embd, int64_t n_ff, bool exl3_scratch = false) {
+    const size_t nat = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
+    const size_t exl = (exl3_scratch && n_embd > 0 && n_ff > 0 && n_embd % 128 == 0 && n_ff % 128 == 0)
+                           ? basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd, n_ff)
+                           : 0;
+    return std::max<size_t>(g_min_scratch, std::max(nat, exl));
 }
 
 }  // namespace
@@ -156,8 +161,8 @@ void PeerExperts::set_min_scratch(size_t bytes) { g_min_scratch = bytes; }
 void PeerExperts::set_capacity(int64_t entries) { g_cap = std::min<int64_t>(std::max<int64_t>(g_cap, entries), kMetaMax); }
 int64_t PeerExperts::capacity() { return g_cap; }
 
-uint64_t PeerExperts::device_overhead_bytes(int64_t n_embd, int64_t n_ff) {
-    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + sizeof(Meta) +
+uint64_t PeerExperts::device_overhead_bytes(int64_t n_embd, int64_t n_ff, bool exl3_scratch) {
+    return (uint64_t) scratch_bytes(n_embd, n_ff, exl3_scratch) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + sizeof(Meta) +
            (uint64_t) g_cap * act_row_bytes(n_embd);
 }
 
@@ -210,13 +215,14 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     n_embd_ = n_embd;
+    n_ff_ = n_ff;
     src_ = &src;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
     hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
     device_ = device;
     // scratch first, so the slots take what is really left
-    const size_t scratch = scratch_bytes(n_ff);
+    const size_t scratch = scratch_bytes(n_embd, n_ff);
     const bool alloc_ok =
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
@@ -235,11 +241,12 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
 }
 
 bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows,
-                             std::string& err) {
+                             std::string& err, bool exl3_scratch) {
     close();
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     n_embd_ = n_embd;
+    n_ff_ = n_ff;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
     hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
@@ -262,7 +269,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activation rows", err) &&
-        ck(cudaMalloc(&d_scratch_, basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff)), "scratch", err);
+        ck(cudaMalloc(&d_scratch_, scratch_bytes(n_embd, n_ff, exl3_scratch)), "scratch", err);
     if (!ok) {
         close();
         return false;
@@ -535,6 +542,12 @@ const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t b
     return dst;
 }
 
+void PeerExperts::flush_fetch() {
+    if (!fetch_) return;
+    On on(device_);
+    (void) cudaStreamQuery(fetch_);
+}
+
 bool PeerExperts::fetched(int64_t expert) const {
     for (int s = 0; s < scratch_used_; ++s)
         if (scratch_[(size_t) s] == expert) return true;
@@ -597,6 +610,186 @@ bool PeerExperts::run_fetched(std::string& err) {
     }
     basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
     launched_rows_ += fetched_rows_;
+    queued_ = true;
+    fetched_groups_ = fetched_rows_ = 0;
+    return true;
+}
+
+void PeerExperts::reset_fetch() {
+    if (queued_) {
+        std::string ignored;
+        (void) idle(ignored);
+    }
+    scratch_used_ = 0;
+    fetched_groups_ = fetched_rows_ = 0;
+}
+
+bool PeerExperts::run_fetched_direct(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k,
+                                     const int32_t* ids, const int32_t* kind, std::string& err) {
+    if (scratch_used_ == 0) return true;
+    if (queued_ && !idle(err)) return false;
+    const int64_t cap = n_tok * k;
+    if (cap <= 0 || cap > g_cap || n_tok > g_cap) {
+        err = "peer experts: window too large";
+        return false;
+    }
+    armed_tok_ = n_tok;
+    armed_k_ = k;
+    armed_L_ = L;
+    if (!plan_fetched(ids, cap, kind, err)) return false;
+    if (fetched_rows_ == 0) return true;
+    On on(device_);
+    if (fetch_) (void) cudaStreamQuery(fetch_);   // submit the H2D copies now before queuing compute
+    if (x != x_host_) {
+        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
+        x_host_ = x;
+    }
+    const cudaStream_t s = stream_;
+    Meta* dm = (Meta*) d_fplan_;
+    // Quantize mapped activations and copy the fetched plan on `stream_` concurrently with `fetch_` H2D DMA.
+    basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, fplan_map_, d_fplan_, (int) (sizeof(Meta) / 4), s);
+    if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
+    basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, fetched_groups_, fetched_rows_,
+                                           d_q8_, d_scratch_, d_out_, s, fetched_groups_);
+    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+    (void) cudaStreamQuery(s);
+    launched_rows_ = fetched_rows_;
+    launched_direct_ = true;
+    queued_ = true;
+    fetched_groups_ = fetched_rows_ = 0;
+    return true;
+}
+
+bool PeerExperts::run_fetched_direct_v8_exl3(const float* x, int64_t n_tok, int64_t k, const int32_t* ids, const int32_t* kind,
+                                             const int32_t* expert_gu_type, const int32_t* expert_d_type, int n_expert_types,
+                                             int default_gu_type, int default_d_type, float swiglu_limit, std::string& err) {
+    if (scratch_used_ == 0) return true;
+    if (queued_ && !idle(err)) return false;
+    const int64_t cap = n_tok * k;
+    if (cap <= 0 || cap > g_cap || n_tok <= 0 || n_tok > g_cap) {
+        err = "peer experts: window too large";
+        return false;
+    }
+    constexpr int kMaxGroups = 64;
+    unsigned long long ptr[kMaxGroups];
+    int32_t gstart[kMaxGroups + 1];
+    int32_t dst[kMetaMax], tok_i[kMetaMax], out_row[kMetaMax];
+    uint32_t vec_off[kMaxGroups], dn_off[kMaxGroups];
+    int gu_t_of[kMaxGroups], d_t_of[kMaxGroups];
+    size_t up_off_of[kMaxGroups];
+    const size_t vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
+    int ng = 0, ne = 0;
+    for (int64_t i = 0; kind && i < cap; ++i) {
+        if (kind[i] != 3) continue;
+        bool seen = false;
+        for (int64_t j = 0; j < i && !seen; ++j) seen = kind[j] == 3 && ids[j] == ids[i];
+        if (seen) continue;
+        if (ng >= kMaxGroups) {
+            err = "peer experts: too many fetched v8 groups";
+            return false;
+        }
+        int s = 0;
+        while (s < scratch_used_ && scratch_[(size_t) s] != ids[i]) ++s;
+        if (s == scratch_used_) {
+            err = "peer experts: a v8 entry was planned in a scratch slot that holds no such expert";
+            return false;
+        }
+        const int32_t eid = ids[i];
+        const int gt = (expert_gu_type && eid >= 0 && eid < n_expert_types) ? expert_gu_type[eid] : default_gu_type;
+        const int dt = (expert_d_type && eid >= 0 && eid < n_expert_types) ? expert_d_type[eid] : default_d_type;
+        const kernels::NativeExpertLayout lb = basalt::kernels::exl3_expert_layout(gt, dt, n_embd_, n_ff_);
+        ptr[ng] = (unsigned long long) (scratch_base_ + (uint64_t) s * scratch_bytes_);
+        gstart[ng] = ne;
+        vec_off[ng] = (uint32_t) (lb.bytes - vec_bytes);
+        dn_off[ng] = (uint32_t) lb.down_off;
+        gu_t_of[ng] = gt;
+        d_t_of[ng] = dt;
+        up_off_of[ng] = lb.up_off;
+        for (int64_t j = i; j < cap; ++j) {
+            if (kind[j] == 3 && ids[j] == eid) {
+                dst[ne] = ne;
+                tok_i[ne] = (int32_t) (j / k);
+                out_row[ne] = (int32_t) j;
+                ++ne;
+            }
+        }
+        ++ng;
+    }
+    if (ng == 0 || ne == 0) return true;
+    gstart[ng] = ne;
+    int32_t gu_idx[kMaxGroups], d_idx[kMaxGroups];
+    basalt::kernels::Exl3RateBucket gu_b[32], d_b[32];
+    int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+    bool gdone[kMaxGroups] = {}, ddone[kMaxGroups] = {};
+    for (int g0 = 0; g0 < ng; ++g0) {
+        if (!gdone[g0]) {
+            if (n_gu >= 32) { err = "peer experts: too many v8 gu buckets"; return false; }
+            const int t = gu_t_of[g0], off = gpos;
+            for (int g = g0; g < ng; ++g)
+                if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
+        }
+        if (!ddone[g0]) {
+            if (n_d >= 32) { err = "peer experts: too many v8 d buckets"; return false; }
+            const int t = d_t_of[g0], off = dpos;
+            for (int g = g0; g < ng; ++g)
+                if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+            d_b[n_d++] = {t, off, dpos - off, 0};
+        }
+    }
+    // Pack into h_fplan_ (sizeof(Meta) bytes): [ptr | start | ng | dst | tok | vec | dn | gui | di | out_row | ne_cnt]
+    const int off_start = 2 * ng;
+    const int off_ng = off_start + ng + 1;
+    const int off_dst = off_ng + 1;
+    const int off_tok = off_dst + ne;
+    const int off_vec = off_tok + ne;
+    const int off_dn = off_vec + ng;
+    const int off_gui = off_dn + ng;
+    const int off_di = off_gui + ng;
+    const int off_out_row = off_di + ng;
+    const int off_ne_cnt = off_out_row + ne;
+    const int total_words = off_ne_cnt + 1;
+    if ((size_t) total_words * 4 > sizeof(Meta)) {
+        err = "peer experts: packed v8 plan exceeds Meta buffer";
+        return false;
+    }
+    auto* words = (uint32_t*) h_fplan_;
+    std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+    std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+    words[off_ng] = (uint32_t) ng;
+    std::memcpy(words + off_dst, dst, (size_t) ne * 4);
+    std::memcpy(words + off_tok, tok_i, (size_t) ne * 4);
+    std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+    std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+    std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+    std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+    std::memcpy(words + off_out_row, out_row, (size_t) ne * 4);
+    words[off_ne_cnt] = (uint32_t) ne;
+    On on(device_);
+    if (fetch_) (void) cudaStreamQuery(fetch_);
+    if (x != x_host_) {
+        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
+        x_host_ = x;
+    }
+    const cudaStream_t s = stream_;
+    // Copy mapped FP32 activations and packed v8 plan via SM kernels on `stream_` concurrently with `fetch_` H2D DMA.
+    basalt::kernels::exl3_copy_rows(x_map_, d_x_, n_tok * n_embd_, s);
+    basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, total_words, s);
+    if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched v8 experts", err)) return false;
+    auto* dp = (uint32_t*) d_fplan_;
+    basalt::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, (const unsigned long long*) dp,
+                                            (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                            (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                            dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                            (const int32_t*) (dp + off_di), d_b, n_d, ne, d_x_, d_scratch_, d_out_, s,
+                                            swiglu_limit);
+    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, (const int32_t*) (dp + off_out_row), ne, n_embd_, s,
+                                      (const int32_t*) (dp + off_ne_cnt));
+    (void) cudaStreamQuery(s);
+    experts_ += ng;
+    entries_ += ne;
+    launched_rows_ = ne;
+    launched_direct_ = true;
     queued_ = true;
     fetched_groups_ = fetched_rows_ = 0;
     return true;

@@ -178,6 +178,10 @@ public:
     const DsLoopAdapter* loop_adapter() const { return loop_adapter_.get(); }
     /// True when the loop adapter is loaded and active (run_passes >= 2 or control).
     bool loop_active() const;
+    /// Split-mode decode peer-fetch scratch slots opened on the idle partner GPU (0 = off, set via --split-peer-fetch N).
+    int split_peer_fetch_slots() const { return tiers_.split_peer_fetch; }
+    /// Device bytes reserved on `card` for the partner card's decode peer-fetch scratch and buffers.
+    uint64_t split_peer_reserve_bytes(int card) const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)

@@ -54,6 +54,7 @@ ExpertTier::~ExpertTier() {
     if (copy_stream_) cudaStreamSynchronize(copy_stream_);
     if (out_stream_) cudaStreamSynchronize(out_stream_);
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+    split_peer_.reset();   // drain partner GPU fetch/compute streams before unpinning & freeing ram_ below
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
@@ -463,6 +464,42 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     auto share = std::make_unique<prefill::PeerShare>();
     if (!share->open(main_dev, dev, d, err)) return false;
     shares_.push_back(std::move(share));
+    return true;
+}
+
+bool ExpertTier::open_split_fetch_peer(int peer_device, int n_slots, std::string& err) {
+    if (!peers_.empty() || peer_device < 0 || n_slots <= 0) return true;
+    int main_dev = 0;
+    cudaGetDevice(&main_dev);
+    if (peer_device == main_dev) return true;
+    uint64_t max_blob = 0;
+    for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
+    if (max_blob == 0) return true;
+    auto p = std::make_unique<core::PeerExperts>();
+    bool need_exl3 = false;
+    for (const ExpertTierSpec::Layer& e : s_.layers) {
+        if (kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type)) {
+            need_exl3 = true;
+            break;
+        }
+        for (int t : e.expert_gu_type)
+            if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) {
+                need_exl3 = true;
+                break;
+            }
+        if (need_exl3) break;
+    }
+    std::string pe;
+    if (!p->open_plain(peer_device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe, need_exl3) ||
+        !p->open_scratch(n_slots, max_blob, pe)) {
+        err = s_.name + ": split fetch peer on GPU " + std::to_string(peer_device) + ": " + pe;
+        return false;
+    }
+    const core::DeviceRates r0 = core::device_rates(main_dev);
+    const core::DeviceRates r1 = core::device_rates(peer_device);
+    split_link0_ = r0.link_bytes > 0 ? r0.link_bytes : 1.0;
+    split_link1_ = r1.link_bytes > 0 ? r1.link_bytes : 1.0;
+    split_peer_ = std::move(p);
     return true;
 }
 
@@ -1724,10 +1761,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
-    core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
-    const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
-    const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
+    core::PeerExperts* pc =
+        !peers_.empty() ? peer_for(layer) : (split_peer_enabled_.load(std::memory_order_relaxed) ? split_peer_.get() : nullptr);
+    const bool split_only = peers_.empty() && pc != nullptr;
+    if (split_only) pc->reset_fetch();
+    const double link0 = !peers_.empty() ? ((size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0) : split_link0_;
+    const double link1 = !peers_.empty() ? ((size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0) : split_link1_;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
+    const int split_peer_cap = split_only ? pc->scratch_free() : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && !looks_.empty()) {
@@ -1776,12 +1817,54 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const int bank = fetch_scratch_bank_;
     uint64_t scratch_off = 0;
     bool waited_scratch = false;
+    double main_time = 0.0, peer_time = 0.0;
+    const double inv_link0 = link0 > 0.0 ? 1.0 / link0 : 1.0;
+    const double inv_link1 = link1 > 0.0 ? 1.0 / link1 : 1.0;
     for (int idx = 0; idx < n_ord && left > 0; ++idx) {
         const int i = order[idx];
         --left;
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
         const bool admit = !use_scratch || !protect_lru || earns_slot(i);
-        if (far > 0) {
+        if (split_only) {
+            // In split_only mode (scratch-only partner GPU without permanent peer homes), send misses that earn a
+            // permanent VRAM slot on main GPU directly into permanent VRAM (1 copy, no double copy), and byte-time
+            // balance remaining misses across main and partner PCIe links so both links finish together.
+            const bool hot_admit = use_scratch ? admit : (main_time <= peer_time || far_started >= split_peer_cap);
+            int32_t slot = -1;
+            if (hot_admit && admit) slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true);
+            if (slot >= 0) {
+                lk.dev[i] = slot_ptr(slot);
+                lk.host[i] = nullptr;
+                ++started;
+                main_time += (double) e_bytes * inv_link0;
+            } else {
+                const bool prefer_peer = far_started < split_peer_cap && main_time > peer_time;
+                const uint64_t aligned = (e_bytes + 255ull) & ~uint64_t(255u);
+                if (prefer_peer && (lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes)) != nullptr) {
+                    ++far_started;
+                    peer_time += (double) e_bytes * inv_link1;
+                } else if (use_scratch && scratch_off + aligned <= fetch_scratch_bank_bytes_) {
+                    if (!waited_scratch && fetch_scratch_released_[bank]) {
+                        cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+                        fetch_scratch_released_[bank] = false;
+                        waited_scratch = true;
+                    }
+                    uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
+                    cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+                    scratch_off += aligned;
+                    lk.dev[i] = dst;
+                    lk.host[i] = nullptr;
+                    ++started;
+                    main_time += (double) e_bytes * inv_link0;
+                } else if (far_started < split_peer_cap &&
+                           (lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes)) != nullptr) {
+                    ++far_started;
+                    peer_time += (double) e_bytes * inv_link1;
+                } else {
+                    continue;
+                }
+            }
+        } else if (far > 0) {
             if (admit) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
@@ -1825,6 +1908,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
+    if (far_started > 0) pc->flush_fetch();
     if (started > 0 || far_started > 0) {
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;

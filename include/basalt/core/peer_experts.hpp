@@ -59,7 +59,8 @@ public:
     /// A tier whose owner keeps the experts' places and fills the slots itself: no expert source, no adaptation.
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
     /// and mapped too. A null `rows`: the card writes into the `out` of each launch, never into an armed share's rows.
-    bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
+    bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows,
+                    std::string& err, bool exl3_scratch = false);
     /// The device bytes free for expert slots.
     uint64_t room() const;
     /// Slots of the given sizes; `admit` says which expert each holds and the loader writes it at `slot_ptr`.
@@ -91,6 +92,8 @@ public:
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
+    /// Resets scratch slot allocation for a scratch-only share that skips arm()/raise() (draining any in-flight work first).
+    void reset_fetch();
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
     int scratch_free() const { return (int) scratch_.size() - scratch_used_; }
     /// Wait for the previous share before submitting peer copies.
@@ -105,15 +108,28 @@ public:
     /// stream of its own; the slot, or null when none is free.  The armed share's next `raise` plans the expert's entries
     /// where kind is 3, and `run_fetched` queues them behind the copies.
     const uint8_t* fetch(int64_t expert, const uint8_t* src, uint64_t bytes);
+    /// Submits queued `fetch()` H2D copies to the partner GPU hardware immediately without waiting.
+    void flush_fetch();
     /// Queues the entries the last `raise` planned in scratch slots behind their copies and the share: the grouped kernels
     /// over the share's activations, the scatter into open_plain's rows.  `finish` waits for them too.
     bool run_fetched(std::string& err);
+    /// Scratch-only share without arm()/raise(): quantizes mapped `x` [n_tok][n_embd] and uploads the fetched plan
+    /// concurrently with the in-flight `fetch()` copies, waits on `fetch_ev_`, runs the grouped kernels (`L`), and
+    /// scatters into open_plain's rows. `finish` waits for them. Zero work when nothing was fetched.
+    bool run_fetched_direct(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k,
+                            const int32_t* ids, const int32_t* kind, std::string& err);
+    /// Scratch-only share for EXL3 / STQ-PAIR1 (uniform or v8 per-expert rates): copies mapped FP32 `x` [n_tok][n_embd]
+    /// and uploads a packed v8 plan on `stream_` concurrently with `fetch_` DMA, waits on `fetch_ev_`, runs
+    /// `exl3_expert_grouped_v8`, and scatters into open_plain's rows.
+    bool run_fetched_direct_v8_exl3(const float* x, int64_t n_tok, int64_t k, const int32_t* ids, const int32_t* kind,
+                                    const int32_t* expert_gu_type, const int32_t* expert_d_type, int n_expert_types,
+                                    int default_gu_type, int default_d_type, float swiglu_limit, std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
     /// slots are sized from what is left.
-    static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff);
+    static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff, bool exl3_scratch = false);
     /// The least scratch a tier opens with, for a model whose experts need more than the native kernels (before any open).
     static void set_min_scratch(size_t bytes);
     /// The most entries (rows x routed experts) a launch takes, for a model whose wide windows use the tier (before any open); never less than the default.
@@ -256,6 +272,7 @@ private:
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
+    int64_t n_ff_ = 0;                                ///< intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
