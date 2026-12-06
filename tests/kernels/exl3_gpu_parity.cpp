@@ -585,12 +585,13 @@ int pair_clamped_gpu_check(cudaStream_t s) {
     return ok ? 0 : 1;
 }
 
-// Multi-rate v8 bundled dispatch (`exl3_expert_grouped_v8`): mixed PAIR1 experts with distinct (gu_type, d_type)
-// combinations (different vec_off and down_off per expert) must match separate `exl3_expert_grouped` calls bit-for-bit.
+// Multi-rate v8 bundled dispatch (`exl3_expert_grouped_v8`): mixed PAIR1 experts spanning KIND=1 (N<=42) and
+// KIND=2 (N>=44), distinct (gu_type, d_type) pairs, and both NARROW (nc<=4) and wide (nc=6) entry counts
+// must match separate `exl3_expert_grouped` calls bit-for-bit.
 int pair_v8_grouped_check(cudaStream_t s) {
-    constexpr int kG = 4, kT = 3;
-    constexpr int kGuN[kG] = {26, 40, 50, 40};
-    constexpr int kDnN[kG] = {26, 26, 50, 56};   // same gu_type (40) with different d_type, same d_type (26) with different gu_type!
+    constexpr int kG = 8, kT = 6;
+    constexpr int kGuN[kG] = {24, 26, 40, 42, 44, 50, 56, 64};
+    constexpr int kDnN[kG] = {26, 24, 42, 40, 56, 44, 64, 50};   // mixed KIND=1/KIND=2 and cross-paired gu/down rates
     constexpr float kLim = 10.0f;
     std::mt19937 rng(777);
     std::vector<float> x;
@@ -609,9 +610,13 @@ int pair_v8_grouped_check(cudaStream_t s) {
         CK(cudaMalloc(&d_blobs[g], fmts[g].bytes));
         CK(cudaMemcpy(d_blobs[g], h_blobs[g].data(), fmts[g].bytes, cudaMemcpyHostToDevice));
     }
-    // Group g processes tokens: g0->{0,2}, g1->{1}, g2->{0,1,2}, g3->{2} (7 entries total, non-trivial dst permutation)
-    const std::vector<std::vector<int>> g_toks = {{0, 2}, {1}, {0, 1, 2}, {2}};
-    const int kE = 7;
+    // Mix nc = 1, 2, 3, 4 (NARROW) and nc = 5, 6 (wide) across KIND=1 (g=0..3) and KIND=2 (g=4..7)
+    const std::vector<std::vector<int>> g_toks = {
+        {0, 2}, {1}, {0, 1, 2, 3, 4, 5}, {2, 4, 5},
+        {0, 1, 2, 3, 4}, {3, 5}, {0, 1, 2, 3}, {4}
+    };
+    int kE = 0;
+    for (const auto& v : g_toks) kE += (int) v.size();
     std::vector<unsigned long long> ptr(kG);
     std::vector<int32_t> start(kG + 1), dst(kE), tok(kE);
     std::vector<uint32_t> vec_off(kG), dn_off(kG);

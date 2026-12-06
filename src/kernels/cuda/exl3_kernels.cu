@@ -224,10 +224,16 @@ struct LaneWin {
 };
 
 // In place over a block of 128 threads: the normalized Sylvester-Hadamard transform of the block's values, the
-// butterflies of the scalar hadamard128.
+// butterflies of the scalar hadamard128. Stages 1..16 stay within a 32-thread warp (bit-exact shuffle, 0 barriers);
+// only stages 32 and 64 exchange across warps via shared memory (4 barriers total instead of 14).
 __device__ __forceinline__ float fwht128(float v, float* sm, int i) {
 #pragma unroll
-    for (int len = 1; len < kHad; len <<= 1) {
+    for (int len = 1; len < 32; len <<= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, v, len);
+        v = (i & len) ? o - v : v + o;
+    }
+#pragma unroll
+    for (int len = 32; len < kHad; len <<= 1) {
         sm[i] = v;
         __syncthreads();
         const float o = sm[i ^ len];
@@ -539,7 +545,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
     float* om = a.out + (size_t) m * a.cap * a.n_out;
     const int ng = a.grp_idx ? a.bucket_n : *a.n_groups;
     pdl_launch_dependents();
-    if ((int) by < ng) {   // the plan and the weights were written before this call: the first band into L2
+    if ((int) by < ng && (N == 0 || (band & 1) == 0)) {   // PAIR1 pair-row (2*W) covers bands 2k and 2k+1 together
         const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : a.mat_off;
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
@@ -564,6 +570,213 @@ template<int K2, int N, int NWARP>
 __global__ void __launch_bounds__(32 * NWARP) exl3_rows_kernel(RowsArgs a) {
     __shared__ float part[NWARP][8][16];
     exl3_rows_stage<K2, N, NWARP>(a, blockIdx.x, blockIdx.y, part);
+}
+
+// Single-dispatch multi-rate PAIR1 kernel for exl3_expert_grouped_v8: fuses all PAIR1 rate buckets of one
+// matrix pass (GU or Down) into one grid (n_mat * bands, total_groups). Every block owns one expert `g`, so
+// rate N and PairRow are block-uniform (0% warp divergence); N <= 42 (KIND=1, NW=2) and N >= 44 (KIND=2, NW=4)
+// execute concurrently across different SMs.
+constexpr int kMaxPairV8Buckets = 21;
+
+struct PairV8Bucket {
+    int32_t off;       // cumulative group start in [0 .. total_groups)
+    int32_t end;       // cumulative group end in [0 .. total_groups)
+    int32_t idx_off;   // start offset in grp_idx[] (= Exl3RateBucket::off)
+    int32_t n;         // PAIR1 rate N in 24..64 (even)
+    size_t up_off;     // gate->up byte stride (GU only; 0 for Down)
+    PairRow row;       // pre-resolved PAIR1 codebook constants
+};
+
+struct PairV8Args {
+    const unsigned long long* grp_ptr;
+    const int32_t* grp_start;
+    const int32_t* grp_idx;
+    const uint32_t* grp_mat_off;   // nullptr for GU, grp_down_off for Down
+    ActRef x;
+    float* out;
+    long long cap;
+    int n_mat, n_in, n_out;
+    int total_groups;
+    int n_buckets;
+    PairV8Bucket buckets[kMaxPairV8Buckets];
+};
+
+__device__ __forceinline__ uint32_t bfe16(uint32_t v, uint32_t pos) {
+    uint32_t r;
+    asm("bfe.u32 %0, %1, %2, 16;" : "=r"(r) : "r"(v), "r"(pos));
+    return r;
+}
+
+template<int KIND>
+struct PairLaneWin {
+    static constexpr int NW = KIND == 1 ? 2 : 4;
+    int idx[NW];
+    int sh[KIND];
+    uint32_t d[KIND == 1 ? 3 : 2];
+    __device__ __forceinline__ PairLaneWin(int lane, int n) {
+        const int W = n >> 1;
+        const int e0 = pair_step_end(n, 8 * lane - 1);
+        const int e1 = pair_step_end(n, 1), e3 = pair_step_end(n, 3);
+        const int e5 = pair_step_end(n, 5), e7 = pair_step_end(n, 7);
+        if constexpr (KIND == 1) {
+            const int e = e0 + e7;
+            const int hi = (e - 1) >> 5;
+            idx[0] = hi;
+            idx[1] = hi == 0 ? W - 1 : hi - 1;
+            sh[0] = ((hi + 1) << 5) - e;
+            d[0] = (uint32_t) (e7 - e1);
+            d[1] = (uint32_t) (e7 - e3);
+            d[2] = (uint32_t) (e7 - e5);
+        } else {
+            const int ea = e0 + e3, eb = e0 + e7;
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            idx[0] = hi0;
+            idx[1] = hi0 == 0 ? W - 1 : hi0 - 1;
+            idx[2] = hi1;
+            idx[3] = hi1 == 0 ? W - 1 : hi1 - 1;
+            sh[0] = ((hi0 + 1) << 5) - ea;
+            sh[1] = ((hi1 + 1) << 5) - eb;
+            d[0] = (uint32_t) (e3 - e1);
+            d[1] = (uint32_t) (e7 - e5);
+        }
+    }
+    __device__ __forceinline__ void frag(const uint32_t (&w)[NW], const PairRow& p, uint32_t (&a)[4]) const {
+        if constexpr (KIND == 1) {
+            const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
+            a[0] = pair_bits(bfe16(v, d[0]), p.mult, p.rot, p.mask0, p.mask1);
+            a[1] = pair_bits(bfe16(v, d[2]), p.mult, p.rot, p.mask0, p.mask1);
+            a[2] = pair_bits(bfe16(v, d[1]), p.mult, p.rot, p.mask0, p.mask1);
+            a[3] = pair_bits(v & 0xffffu, p.mult, p.rot, p.mask0, p.mask1);
+        } else {
+            const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
+            const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
+            a[0] = pair_bits(bfe16(v0, d[0]), p.mult, p.rot, p.mask0, p.mask1);
+            a[1] = pair_bits(bfe16(v1, d[1]), p.mult, p.rot, p.mask0, p.mask1);
+            a[2] = pair_bits(v0 & 0xffffu, p.mult, p.rot, p.mask0, p.mask1);
+            a[3] = pair_bits(v1 & 0xffffu, p.mult, p.rot, p.mask0, p.mask1);
+        }
+    }
+};
+
+template<int KIND, bool NARROW>
+__device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ tiles, int n, const PairRow& p,
+                                                   int b0, int b1, const ActRef& x, size_t row0, int nc, int n_in,
+                                                   float (*part)[16], int lane) {
+    using LW = PairLaneWin<KIND>;
+    const LW lw(lane, n);
+    const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
+    const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
+    const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
+    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
+    const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
+    const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * (size_t) n;
+        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+        float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
+            uint32_t w[4][LW::NW];
+            uint2 h[4], l[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + (size_t) i * (size_t) n + lw.idx[j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t a[4];
+                lw.frag(w[i], p, a);
+                mma16816(dh, a, h[i].x, h[i].y);
+                if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
+            if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+        }
+    }
+    float run[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+    if (NARROW && tig >= 2) return;
+    if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
+    if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+}
+
+template<int KIND, int NWARP>
+__device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict__ tiles, int n, const PairRow& p,
+                                                      const ActRef& x, size_t row0, int nc, int n_in,
+                                                      float* __restrict__ out, int n_out, int band,
+                                                      float (*part)[8][16]) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
+    if (nc <= 4)
+        band_rows_pair_dyn<KIND, true>(tiles, n, p, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in,
+                                       part[warp], lane);
+    else
+        band_rows_pair_dyn<KIND, false>(tiles, n, p, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in,
+                                        part[warp], lane);
+    __syncthreads();
+    if (threadIdx.x < 16 * nc) {
+        const int c = threadIdx.x >> 4, o = threadIdx.x & 15;
+        float v = part[0][c][o];
+#pragma unroll
+        for (int w = 1; w < NWARP; ++w) v += part[w][c][o];
+        out[(size_t) c * n_out + 16 * band + o] = v;
+    }
+    __syncthreads();
+}
+
+template<int NWARP>
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 5 ? 6 : 4) exl3_pair_rows_v8_kernel(PairV8Args a) {
+    __shared__ float part[NWARP][8][16];
+    const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
+    const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
+                    a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
+    float* om = a.out + (size_t) m * a.cap * a.n_out;
+    pdl_launch_dependents();
+    if ((int) blockIdx.y < a.total_groups && (band & 1) == 0) {
+        int b0 = 0;
+        while (b0 + 1 < a.n_buckets && (int) blockIdx.y >= a.buckets[b0].end) ++b0;
+        const PairV8Bucket& bk0 = a.buckets[b0];
+        const int g0 = a.grp_idx[bk0.idx_off + ((int) blockIdx.y - bk0.off)];
+        const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : (size_t) 0;
+        const char* t0 = (const char*) (a.grp_ptr[g0] + moff + (size_t) m * bk0.up_off) +
+                         ((size_t) (band >> 1) * (size_t) kt_n * (size_t) bk0.n) * sizeof(uint32_t);
+        for (int o = 128 * threadIdx.x; o < kt_n * bk0.n * 4; o += 128 * blockDim.x)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+    }
+    pdl_wait();
+    for (int gi = (int) blockIdx.y; gi < a.total_groups; gi += (int) gridDim.y) {
+        int bi = 0;
+        while (bi + 1 < a.n_buckets && gi >= a.buckets[bi].end) ++bi;
+        const PairV8Bucket& bk = a.buckets[bi];
+        const int g = a.grp_idx[bk.idx_off + (gi - bk.off)];
+        const int n = bk.n;
+        const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g] : (size_t) 0;
+        const size_t bwords = (size_t) (band >> 1) * (size_t) kt_n * (size_t) n + (size_t) (band & 1) * (size_t) (n >> 1);
+        const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff + (size_t) m * bk.up_off) + bwords;
+        const int e1 = a.grp_start[g + 1];
+        if (n <= 42) {
+            for (int e = a.grp_start[g]; e < e1; e += 8)
+                band_entries_pair_dyn<1, NWARP>(tiles, n, bk.row, xm, (size_t) e, min(8, e1 - e), a.n_in,
+                                                om + (size_t) e * a.n_out, a.n_out, band, part);
+        } else {
+            for (int e = a.grp_start[g]; e < e1; e += 8)
+                band_entries_pair_dyn<2, NWARP>(tiles, n, bk.row, xm, (size_t) e, min(8, e1 - e), a.n_in,
+                                                om + (size_t) e * a.n_out, a.n_out, band, part);
+        }
+    }
 }
 
 // One 128 x 128 block (input block kb, output block nb) of matrix M in the original basis: all the tile's 128 rows in
@@ -761,6 +974,45 @@ void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     else launch_pair_rows_w<8>(n, grid, s, a);
 }
 
+bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
+                        const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
+                        float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s) {
+    int n_active = 0, total = 0;
+    for (int bi = 0; bi < n_buckets; ++bi) {
+        if (buckets[bi].count <= 0) continue;
+        if (!cpu::stq_pair_supported(buckets[bi].type)) return false;
+        ++n_active;
+        total += buckets[bi].count;
+    }
+    if (n_active <= 1 || n_active > kMaxPairV8Buckets || total <= 0) return false;
+    PairV8Args a{};
+    a.grp_ptr = grp_ptr;
+    a.grp_start = grp_start;
+    a.grp_idx = grp_idx;
+    a.grp_mat_off = grp_mat_off;
+    a.x = x;
+    a.out = out;
+    a.cap = cap;
+    a.n_mat = n_mat;
+    a.n_in = n_in;
+    a.n_out = n_out;
+    a.total_groups = total;
+    int pos = 0, out_bi = 0;
+    for (int bi = 0; bi < n_buckets; ++bi) {
+        const Exl3RateBucket& b = buckets[bi];
+        if (b.count <= 0) continue;
+        const int n = cpu::stq_pair_n(b.type);
+        a.buckets[out_bi++] = {pos, pos + b.count, b.off, n, b.up_off, kPairRows[(n - 24) / 2]};
+        pos += b.count;
+    }
+    a.n_buckets = out_bi;
+    const dim3 grid((unsigned) (n_mat * (n_out / 16)), (unsigned) (total > 65535 ? 65535 : total));
+    const int nb = n_in / kHad;
+    if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_kernel<5>, grid, dim3(32 * 5), 0, s, a);
+    else launch_pdl(exl3_pair_rows_v8_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+    return true;
+}
+
 size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
 // Matrices of one type in the original basis: matrix m's row r is dst row (r * row_mul + row_add), n_in values, laid
@@ -934,25 +1186,31 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
                                                                          0, grp_vec_off, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);
-    for (int bi = 0; bi < n_gu_buckets; ++bi) {
-        const Exl3RateBucket& b = gu_buckets[bi];
-        if (b.count <= 0) continue;
-        RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, b.up_off, (long long) cap_entries, 2, ne, nf,
-                   gu_grp_idx + b.off, nullptr, b.count};
-        const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
-        if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, a);
-        else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
+    if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
+                            (long long) cap_entries, 2, ne, nf, s)) {
+        for (int bi = 0; bi < n_gu_buckets; ++bi) {
+            const Exl3RateBucket& b = gu_buckets[bi];
+            if (b.count <= 0) continue;
+            RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, b.up_off, (long long) cap_entries, 2, ne, nf,
+                       gu_grp_idx + b.off, nullptr, b.count};
+            const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
+            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, a);
+            else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
+        }
     }
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
-    for (int bi = 0; bi < n_d_buckets; ++bi) {
-        const Exl3RateBucket& b = d_buckets[bi];
-        if (b.count <= 0) continue;
-        RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, 0, (size_t) 0, (long long) cap_entries, 1, nf, ne,
-                   d_grp_idx + b.off, grp_down_off, b.count};
-        const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
-        if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, d);
-        else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
+    if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
+                            (long long) cap_entries, 1, nf, ne, s)) {
+        for (int bi = 0; bi < n_d_buckets; ++bi) {
+            const Exl3RateBucket& b = d_buckets[bi];
+            if (b.count <= 0) continue;
+            RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, 0, (size_t) 0, (long long) cap_entries, 1, nf, ne,
+                       d_grp_idx + b.off, grp_down_off, b.count};
+            const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
+            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, d);
+            else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
+        }
     }
     launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
                (const float*) dn, out, (size_t) 0, grp_vec_off, ne, nf);
