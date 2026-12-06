@@ -21,7 +21,7 @@ struct NativeFmt;
 
 inline constexpr int kExl3TypeBase = 160;
 inline constexpr int kExl3Had = 128;
-inline constexpr int kExl3MaxN = 4096;                            ///< widest input
+inline constexpr int kExl3MaxN = 8192;                            ///< widest input
 inline constexpr int kExl3MaxTokens = 8;                          ///< largest token group per call
 inline constexpr uint32_t kExl3Mul1 = 0x83DCD12Du;
 inline constexpr float kExl3KInv = 0.00676727294921875f;          ///< fp16 0x1eee
@@ -107,9 +107,9 @@ inline bool stq_pair_supported(int type) noexcept {
 }
 /// The halfword count n of a PAIR1 type; 0 for any other type.
 inline int stq_pair_n(int type) noexcept { return stq_pair_supported(type) ? kStqPairMinN + 2 * (type - kStqPairTypeBase) : 0; }
-/// Bytes of a matrix's pair-major trellis: n_in * n_out * n / 16 (the same expression as exl3_matrix_bytes).
+/// Bytes of a matrix's pair-major trellis: (n_in/16) * (n_out/16) tiles of 2*n bytes = n_in * n_out * n / 128.
 inline size_t stq_pair_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept {
-    return (size_t) (n_in * n_out * stq_pair_n(type) / 16);
+    return (size_t) (n_in * n_out * stq_pair_n(type) / 128);
 }
 /// The six fp16 vectors of a PAIR1 blob: the same layout as EXL3's.
 inline size_t stq_pair_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return exl3_vec_bytes(n_embd, n_ff); }

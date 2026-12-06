@@ -339,9 +339,10 @@ int fmt_checks() {
     refuses("a zero n_ff", !cpu::native_fmt(t, t, H, 0, f, err));
     refuses("a negative n_embd", !cpu::native_fmt(t, t, -128, FF, f, err));
     refuses("a type id at the int limits", !cpu::exl3_supported(INT_MIN) && !cpu::exl3_supported(INT_MAX) && cpu::exl3_supported(t));
-    const bool wide = !cpu::native_fmt(t, t, 4224, FF, f, err);
-    refuses("4224 inputs", wide && err.find("4096") != std::string::npos);
-    refuses("4224 inputs (as not whole blocks)", wide && err.find("128-value") == std::string::npos);
+    const int over = cpu::kExl3MaxN + 128;
+    const bool wide = !cpu::native_fmt(t, t, over, FF, f, err);
+    refuses("inputs past kExl3MaxN", wide && err.find(std::to_string(cpu::kExl3MaxN)) != std::string::npos);
+    refuses("inputs past kExl3MaxN (as not whole blocks)", wide && err.find("128-value") == std::string::npos);
     const bool ok = cpu::native_fmt(t, t, H, FF, f, err) && f.gu_act == cpu::kNativeActF32 && f.d_act == cpu::kNativeActF32 &&
                     f.act_bytes == 4 * (size_t) H && f.h_bytes == 4 * (size_t) FF;
     if (!ok) { std::printf("  native_fmt of an EXL3 layer: %s\n", err.c_str()); ++failures; }

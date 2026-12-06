@@ -428,7 +428,9 @@ int fmt_checks() {
                                     !cpu::stq_pair_supported(cpu::kStqPairTypeBase + 21) && cpu::stq_pair_supported(t));
     const bool ok = cpu::native_fmt(t, t, H, FF, f, err) && f.gu_act == cpu::kNativeActF32 && f.d_act == cpu::kNativeActF32 &&
                     f.act_bytes == 4 * (size_t) H && f.h_bytes == 4 * (size_t) FF &&
-                    f.gu_row == cpu::stq_pair_matrix_bytes(t, H, 1) && f.d_row == cpu::stq_pair_matrix_bytes(t, FF, 1);
+                    f.gu_row == cpu::stq_pair_matrix_bytes(t, H, 1) && f.d_row == cpu::stq_pair_matrix_bytes(t, FF, 1) &&
+                    cpu::stq_pair_matrix_bytes(cpu::kStqPairTypeBase + (40 - 24) / 2, 5120, 2304) ==
+                        (size_t) 72 * 320 * 2 * 40 * 2;
     if (!ok) { std::printf("  native_fmt of a PAIR1 layer: %s\n", err.c_str()); ++failures; }
     std::printf("native_fmt PAIR1 refusals and the F32 activation form: %s\n", failures ? "FAIL" : "ok");
     return failures;
