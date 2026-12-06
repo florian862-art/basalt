@@ -326,8 +326,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
     // second stdout relay line (their own RAM/VRAM details still go to the engine log below)
     if (!s_.shared_pool) {
+        uint64_t resident_bytes = 0;
+        for (int l = 0; l < n_layers_; ++l)
+            resident_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
+                                  ? layer_bytes(l)
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
         std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
-                    (double) one_each_ram * cover_ / 1e9, pool_->workers());   // the server keeps the words after the name
+                    (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
         std::fflush(stdout);
     }
     basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,

@@ -605,8 +605,9 @@ private:
             if (staged) cudaEventRecord(staged->done, dq_st_);
 
             cudaStreamWaitEvent(st, dq_done_[d], 0);
-            for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
-                const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
+            const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
+            for (int64_t r0 = 0; r0 < ne; r0 += chunk_rows) {
+                const int nc = (int) std::min<int64_t>(chunk_rows, ne - r0);
                 gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
                 if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[d], CUDA_R_16F, n,
                                  x_f16, CUDA_R_16F, n, &zero, gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
