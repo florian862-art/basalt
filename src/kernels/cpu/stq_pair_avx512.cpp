@@ -1,115 +1,313 @@
-// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + BW + VL + DQ).  See
-// include/basalt/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_cpu.cpp for the arithmetic; this file computes
-// the same floats as the scalar and AVX2 kernels, in the same order (input 0 .. 127 in block order, then the block
-// scale).  Compiled for AVX-512 only and reached behind cpu_avx512_ok(), so nothing here can fault on an older CPU.
+// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + BW + VL + VNNI + VBMI).
+// See include/basalt/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_avx2.cpp for the pure-integer arithmetic.
+// Compiled for AVX-512 only and reached behind cpu_avx512_ok(), so nothing here can fault on an older CPU.
+//
+// 512-bit ZMM pure-integer + AVX-512 VNNI path (bit-exact with stq_pair_avx2.cpp and stq_pair_avx2_vnni.cpp):
+// 1. Both chunks (ch0 in low 256-bit lane, ch1 in high 256-bit lane) of output group g / g + 8 are extracted
+//    together into a single 512-bit ZMM register (16 odd codewords, 32 weights per tile).
+// 2. Pure-integer exact FP16 halfSum decode (`half_signed_i16_512`) using `vpsubusw` + mask-negate (`vpmovw2m` +
+//    `vpsubw {k}`), native `vprold` (`_mm512_rol_epi32`) for the PAIR1 rotation, and `vmovdqu16 {k}` blend:
+//    0 KiB LUT, 0 vcvtph2ps, 0 vpgatherdd, 0 stack scatter.
+// 3. Single 512-bit `_mm512_dpwssd_epi32` (`vpdpwssd zmm`) per token accumulates all 16 pairs (32 MACs/instr);
+//    splitting k = 0..7 into four 2-tile quarters keeps every int32 lane strictly overflow-free even after folding
+//    low + high 256-bit halves (`max |acc| = 8 * 15464 * 16384 = 2.027e9 < INT32_MAX`), guaranteeing bit-exact
+//    equivalence with AVX2 / AVX-VNNI.
+// 4. Pair-major band pairing (`band` and `band + 1` together) reads each pair-major weight block and prepares
+//    `q512` activations once per 32 output rows instead of twice.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 
 namespace basalt::kernels::cpu::exl3_detail {
 namespace {
-#include "exl3_avx512_tables.hpp"
 
-// the 8 low 16-bit halves of 8 uint32, as 8 fp16 bits in a __m128i
-inline __m128i pack16(__m256i v) {
-    const __m256i sh = _mm256_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
-                                        0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
-    const __m256i p = _mm256_shuffle_epi8(v, sh);
-    return _mm_unpacklo_epi64(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
-}
+#if defined(_MSC_VER)
+#define STQ512_FORCEINLINE __forceinline
+#else
+#define STQ512_FORCEINLINE __attribute__((always_inline)) inline
+#endif
 
-// halfSumScaled of 8 uint32: f16(lo) + f16(hi), f16, * 4096, f16, all round-to-nearest-even as the reference
-inline __m128i half_sum_scaled8(__m256i h) {
-    const __m256 lo = _mm256_cvtph_ps(pack16(h));
-    const __m256 hi = _mm256_cvtph_ps(pack16(_mm256_srli_epi32(h, 16)));
-    const __m128i sum = _mm256_cvtps_ph(_mm256_add_ps(lo, hi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    const __m256 s = _mm256_mul_ps(_mm256_cvtph_ps(sum), _mm256_set1_ps(4096.0f));
-    return _mm256_cvtps_ph(s, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-}
+struct OddGroup512 {
+    alignas(64) uint8_t bctl[64];
+    alignas(64) uint32_t bshr[16];
+    int boff0;
+    int boff1;
+};
 
-// the 8 odd lanes 1, 3, .., 15 of a 16-lane state vector, as 8 codewords
-inline __m256i odd8(__m512i st) {
-    const __m512i idx = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0);
-    return _mm512_extracti64x4_epi64(_mm512_permutexvar_epi32(idx, st), 0);
-}
+struct OddTables512 {
+    OddGroup512 g[8];
+    int share;   // 2: one 16-byte load serves both chunks of a group (n <= 40); 1: one load per chunk
+};
 
-// the 8 pairs' two weights: w0 lane m = weight at (in, out) of pair m, w1 lane m = (in + 1, out)
-inline void pair_weights(__m256i cw, const StqPair& p, __m256& w0, __m256& w1) {
-    const __m256i prod = _mm256_mullo_epi32(cw, _mm256_set1_epi32((int) p.mult));
-    const __m128i b0 = half_sum_scaled8(_mm256_and_si256(prod, _mm256_set1_epi32((int) p.mask0)));
-    const __m256i rot = _mm256_or_si256(_mm256_slli_epi32(prod, (int) p.rot),
-                                        _mm256_srli_epi32(prod, 32 - (int) p.rot));
-    const __m128i b1 = half_sum_scaled8(_mm256_and_si256(rot, _mm256_set1_epi32((int) p.mask1)));
-    w0 = _mm256_cvtph_ps(b0);
-    w1 = _mm256_cvtph_ps(b1);
-}
+// Reorder each chunk's 8 pairs so low 128-bit lane holds output g (inputs {0,1,2,3,8,9,10,11} for ch0,
+// {4,5,6,7,12,13,14,15} for ch1) and high 128-bit lane holds output g + 8 with the identical input order.
+constexpr int kLanePair512[8] = {0, 4, 1, 5, 2, 6, 3, 7};
 
-// one tile's 256 weights in row-major order, w[16 input + output]
-template<int SH>
-inline void decode_tile(const uint8_t* tp, size_t tile, const Tables512& tb, const StqPair& p, float w[256]) {
-    for (int g = 0; g < 8; ++g) {
-        __m512i st0, st1;
-        states32_512<SH>(tp, tile, g == 0, tb.c[2 * g], tb.c[2 * g + 1], st0, st1);
-        for (int mm = 0; mm < 2; ++mm) {
-            __m256 w0, w1;
-            pair_weights(odd8(mm ? st1 : st0), p, w0, w1);
-            alignas(32) float a0[8], a1[8];
-            _mm256_store_ps(a0, w0);
-            _mm256_store_ps(a1, w1);
-            for (int m = 0; m < 8; ++m) {
-                const int j = 16 * g + 8 * mm + m;
-                const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
-                w[16 * in + out] = a0[m];
-                w[16 * (in + 1) + out] = a1[m];
-            }
-        }
-    }
-}
-
-template<int NT, int SH>
-void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
-    const Tables512& tb = pair_tables512(n);
-    const int it = n_in / 16;
-    const size_t tile = (size_t) 2 * n;
-    const StqPair& p = stq_pair_row(n);
-    for (int band = r0 / 16; band < r1 / 16; ++band) {
-        __m512 facc[NT];
-        for (int t = 0; t < NT; ++t) facc[t] = _mm512_setzero_ps();
-        for (int b = 0; b < it / 8; ++b) {
-            __m512 bacc[NT];
-            for (int t = 0; t < NT; ++t) bacc[t] = _mm512_setzero_ps();
-            for (int kt = 8 * b; kt < 8 * b + 8; ++kt) {
-                const uint8_t* tp = w + (size_t) ((band / 2) * it + kt) * 4 * n + (size_t) (band % 2) * 2 * n;
-                float wv[256];
-                decode_tile<SH>(tp, tile, tb, p, wv);
-                for (int i = 0; i < 16; ++i) {
-                    const __m512 wr = _mm512_loadu_ps(wv + 16 * i);
-                    for (int t = 0; t < NT; ++t)
-                        bacc[t] = _mm512_fmadd_ps(wr, _mm512_set1_ps((float) a[t]->qi[16 * kt + i]), bacc[t]);
+inline OddTables512 make_odd_tables512(int n) {
+    OddTables512 t{};
+    const int bytes = 2 * n;
+    const auto step_end = [&](int s) { return ((s + 1) * n) >> 4; };
+    int pos[16][8][3], lo[16], hi[16];
+    uint8_t ch_bctl[16][32];
+    uint32_t ch_bshr[16][8];
+    int ch_boff[16];
+    for (int u = 0; u < 16; ++u) {
+        lo[u] = 1 << 30;
+        hi[u] = -1;
+        for (int m = 0; m < 8; ++m) {
+            const int r = kLanePair512[m];
+            const int s = 16 * u + 2 * r + 1;
+            const int e = step_end(s), s0 = e - 16;
+            const int sb = s0 >= 0 ? s0 / 8 : -((-s0 + 7) / 8), off = s0 - 8 * sb;
+            for (int j = 0; j < 3; ++j) {
+                const int sj = sb + 2 - j, fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
+                const int p = (j == 0 && off == 0) ? -1 : 4 * (fl + 1) + 3 - (sj - 4 * fl);
+                pos[u][m][j] = p;
+                if (p >= 0) {
+                    lo[u] = p < lo[u] ? p : lo[u];
+                    hi[u] = p > hi[u] ? p : hi[u];
                 }
             }
-            for (int t = 0; t < NT; ++t) facc[t] = _mm512_fmadd_ps(bacc[t], _mm512_set1_ps(a[t]->d[b]), facc[t]);
+            ch_bshr[u][m] = (uint32_t) (8 - off);
         }
-        for (int t = 0; t < NT; ++t) _mm512_storeu_ps(out[t] + 16 * band, facc[t]);
+    }
+    const auto place = [&](int u0, int cnt, bool set) {
+        int l = 1 << 30, h = -1;
+        for (int u = u0; u < u0 + cnt; ++u) {
+            l = lo[u] < l ? lo[u] : l;
+            h = hi[u] > h ? hi[u] : h;
+        }
+        const int boff = l < 4 ? -1 : (l - 4 + 16 <= bytes ? l - 4 : bytes - 16), at = boff < 0 ? 0 : boff + 4;
+        if ((l < 4 && u0 != 0) || l < at || h - at > 15) return false;
+        for (int u = u0; set && u < u0 + cnt; ++u) {
+            ch_boff[u] = boff;
+            for (int m = 0; m < 8; ++m)
+                for (int j = 0; j < 4; ++j)
+                    ch_bctl[u][4 * m + j] = (uint8_t) (j < 3 && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
+        }
+        return true;
+    };
+    t.share = 2;
+    for (;; t.share /= 2) {
+        bool ok = true;
+        for (int u = 0; u < 16; u += t.share) ok = ok && place(u, t.share, false);
+        if (ok) break;
+        if (t.share == 1) {
+            basalt::log::error("basalt", "stq pair avx512 tables: no window fits rate n=%d", n);
+            std::abort();
+        }
+    }
+    for (int u = 0; u < 16; u += t.share) place(u, t.share, true);
+    for (int g = 0; g < 8; ++g) {
+        std::memcpy(t.g[g].bctl, ch_bctl[2 * g], 32);
+        std::memcpy(t.g[g].bctl + 32, ch_bctl[2 * g + 1], 32);
+        std::memcpy(t.g[g].bshr, ch_bshr[2 * g], 8 * sizeof(uint32_t));
+        std::memcpy(t.g[g].bshr + 8, ch_bshr[2 * g + 1], 8 * sizeof(uint32_t));
+        t.g[g].boff0 = ch_boff[2 * g];
+        t.g[g].boff1 = ch_boff[2 * g + 1];
+    }
+    return t;
+}
+
+inline const OddTables512& odd_tables512(int n) {
+    struct All {
+        OddTables512 t[65];
+        All() {
+            for (int r = kStqPairMinN; r <= kStqPairMaxN; r += 2) t[r] = make_odd_tables512(r);
+        }
+    };
+    static const All all;
+    return all.t[n];
+}
+
+constexpr float kInvBlockScale512 = 1.0f / 2048.0f;   // 1 / (4096 / 2)
+
+STQ512_FORCEINLINE __m512i extract16_512(__m512i v, __m512i bctl, __m512i bshr) {
+    return _mm512_and_si512(_mm512_srlv_epi32(_mm512_shuffle_epi8(v, bctl), bshr), _mm512_set1_epi32(0xffff));
+}
+
+// Exact pure-integer decode of 32 masked FP16 halves (exponent e in 0..3) into 32 signed int16 magnitudes * 4096.
+// Identical to AVX2 `half_signed_i16`: `mag = x + max(x - 2048, 0) + 2*max(x - 3072, 0)` where x = h & 0x0fff,
+// negated wherever bit 15 of h is set (`h == 0x8000` has mag == 0 -> -0 == 0, matching `vpsignw` on all 65,536 values).
+STQ512_FORCEINLINE __m512i half_signed_i16_512(__m512i h) {
+    const __m512i x = _mm512_and_si512(h, _mm512_set1_epi16(0x0fff));
+    const __m512i y = _mm512_subs_epu16(x, _mm512_set1_epi16(2048));
+    const __m512i z = _mm512_subs_epu16(x, _mm512_set1_epi16(3072));
+    const __m512i mag = _mm512_add_epi16(_mm512_add_epi16(x, y), _mm512_add_epi16(z, z));
+    const __mmask32 neg = _mm512_movepi16_mask(h);
+    return _mm512_mask_sub_epi16(mag, neg, _mm512_setzero_si512(), mag);
+}
+
+// Pure-integer decode of 16 PAIR1 codewords into 16 packed `(int16_t w0, int16_t w1)` pairs scaled by 4096 (exact).
+template<int ROT>
+STQ512_FORCEINLINE __m512i decode16_int_i16_512(__m512i cw, __m512i v_mult, __m512i v_m0, __m512i v_m1) {
+    const __m512i prod = _mm512_mullo_epi32(cw, v_mult);
+    const __m512i s0 = half_signed_i16_512(_mm512_and_si512(prod, v_m0));
+    const __m512i rot = _mm512_rol_epi32(prod, ROT);
+    const __m512i s1 = half_signed_i16_512(_mm512_and_si512(rot, v_m1));
+    const __m512i w0 = _mm512_add_epi16(s0, _mm512_srli_epi32(s0, 16));   // low 16 bits of each dword
+    const __m512i w1 = _mm512_add_epi16(s1, _mm512_slli_epi32(s1, 16));   // high 16 bits of each dword
+    return _mm512_mask_mov_epi16(w0, (__mmask32) 0xAAAAAAAAu, w1);
+}
+
+STQ512_FORCEINLINE __m512i stq_dpwssd_512(__m512i acc, __m512i w, __m512i q) {
+#if defined(__AVX512VNNI__)
+    return _mm512_dpwssd_epi32(acc, w, q);
+#else
+    return _mm512_add_epi32(acc, _mm512_madd_epi16(w, q));
+#endif
+}
+
+STQ512_FORCEINLINE void reduce8_f32_512(const __m256 (&acc)[8], __m256& lo, __m256& hi) {
+    __m256 q[2];
+    for (int h = 0; h < 2; ++h) {
+        const __m256* x = acc + 4 * h;
+        const __m256 b01 = _mm256_add_ps(_mm256_unpacklo_ps(x[0], x[1]), _mm256_unpackhi_ps(x[0], x[1]));
+        const __m256 b23 = _mm256_add_ps(_mm256_unpacklo_ps(x[2], x[3]), _mm256_unpackhi_ps(x[2], x[3]));
+        const __m256 lo64 = _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(b01), _mm256_castps_pd(b23)));
+        const __m256 hi64 = _mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(b01), _mm256_castps_pd(b23)));
+        q[h] = _mm256_add_ps(lo64, hi64);
+    }
+    lo = _mm256_permute2f128_ps(q[0], q[1], 0x20);   // outputs 0 .. 7
+    hi = _mm256_permute2f128_ps(q[0], q[1], 0x31);   // outputs 8 .. 15
+}
+
+template<int NT, int SH, int ROT>
+STQ512_FORCEINLINE void accum_band_block512(const OddTables512& tb, const StqPair& p, const uint8_t* blk_base,
+                                            size_t tile, size_t tile_stride, const __m512i (&q512)[8][NT],
+                                            const Exl3Act* const* a, int b, __m256 (&facc)[NT][2]) {
+    const __m512i v_mult = _mm512_set1_epi32((int) p.mult);
+    const __m512i v_m0 = _mm512_set1_epi32((int) p.mask0);
+    const __m512i v_m1 = _mm512_set1_epi32((int) p.mask1);
+    __m256 blk[NT][8];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (int g = 0; g < 8; ++g) {
+        const OddGroup512& gr = tb.g[g];
+        const __m512i bctl = _mm512_load_si512((const __m512i*) gr.bctl);
+        const __m512i bshr = _mm512_load_si512((const __m512i*) gr.bshr);
+        const int off0 = gr.boff0, off1 = gr.boff1;
+        for (int t = 0; t < NT; ++t) blk[t][g] = _mm256_setzero_ps();
+        // Split k = 0..7 into four 2-tile quarters: folding low+high 256-bit lanes gives 8 products/lane
+        // (max |sum| = 8 * 15464 * 16384 = 2.027e9 < INT32_MAX, bit-exact with AVX2 / AVX-VNNI).
+        for (int kh = 0; kh < 4; ++kh) {
+            __m512i acc[NT];
+            for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+            for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
+                const uint8_t* tp = blk_base + (size_t) k * tile_stride;
+                __m512i v;
+                if constexpr (SH == 2) {
+                    __m128i raw0;
+                    if (g == 0 && off0 < 0) {
+                        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
+                        raw0 = _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12);
+                    } else {
+                        raw0 = _mm_loadu_si128((const __m128i*) (tp + off0));
+                    }
+                    v = _mm512_broadcast_i32x4(raw0);
+                } else {
+                    __m128i raw0, raw1;
+                    if (g == 0 && (off0 < 0 || off1 < 0)) {
+                        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
+                        const __m128i first = _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12);
+                        raw0 = off0 < 0 ? first : _mm_loadu_si128((const __m128i*) (tp + off0));
+                        raw1 = off1 < 0 ? first : _mm_loadu_si128((const __m128i*) (tp + off1));
+                    } else {
+                        raw0 = _mm_loadu_si128((const __m128i*) (tp + off0));
+                        raw1 = _mm_loadu_si128((const __m128i*) (tp + off1));
+                    }
+                    v = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_broadcastsi128_si256(raw0)),
+                                           _mm256_broadcastsi128_si256(raw1), 1);
+                }
+                const __m512i w = decode16_int_i16_512<ROT>(extract16_512(v, bctl, bshr), v_mult, v_m0, v_m1);
+                for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd_512(acc[t], w, q512[k][t]);
+            }
+            for (int t = 0; t < NT; ++t) {
+                const __m256i sum256 =
+                    _mm256_add_epi32(_mm512_castsi512_si256(acc[t]), _mm512_extracti64x4_epi64(acc[t], 1));
+                blk[t][g] = _mm256_add_ps(blk[t][g], _mm256_cvtepi32_ps(sum256));
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        __m256 s0, s1;
+        reduce8_f32_512(blk[t], s0, s1);
+        const __m256 d = _mm256_set1_ps(a[t]->d[b] * kInvBlockScale512);
+        facc[t][0] = _mm256_fmadd_ps(s0, d, facc[t][0]);
+        facc[t][1] = _mm256_fmadd_ps(s1, d, facc[t][1]);
     }
 }
 
-template<int SH>
-void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
+template<int NT>
+STQ512_FORCEINLINE void prep_block_q512(const Exl3Act* const* a, int b, __m512i (&q512)[8][NT]) {
+    const __m256i mul_q15 = _mm256_set1_epi16(16384);   // unbiased round-to-nearest qi / 2, range [-16384, +16384]
+    for (int k = 0; k < 8; ++k) {
+        const int base_i = 16 * (8 * b + k);
+        for (int t = 0; t < NT; ++t) {
+            const __m256i q15 = _mm256_mulhrs_epi16(_mm256_loadu_si256((const __m256i*) (a[t]->qi + base_i)), mul_q15);
+            const __m128i lo = _mm256_castsi256_si128(q15);
+            const __m128i hi = _mm256_extracti128_si256(q15, 1);
+            const __m256i qa = _mm256_broadcastsi128_si256(_mm_unpacklo_epi64(lo, hi));
+            const __m256i qb = _mm256_broadcastsi128_si256(_mm_unpackhi_epi64(lo, hi));
+            q512[k][t] = _mm512_inserti64x4(_mm512_castsi256_si512(qa), qb, 1);
+        }
+    }
+}
+
+template<int NT, int SH, int ROT>
+void stq_rows_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
+    const OddTables512& tb = odd_tables512(n);
+    const StqPair& p = stq_pair_row(n);
+    const int it = n_in / 16;
+    const size_t tile = (size_t) 2 * n;
+    const size_t tile_stride = (size_t) 4 * n;   // pair-major: 2 tiles per (pair, kt)
+    const int band0 = r0 / 16, band1 = r1 / 16;
+    for (int band = band0; band < band1;) {
+        const bool paired = (band & 1) == 0 && band + 1 < band1;
+        __m256 facc0[NT][2], facc1[NT][2];
+        for (int t = 0; t < NT; ++t) {
+            facc0[t][0] = facc0[t][1] = _mm256_setzero_ps();
+            facc1[t][0] = facc1[t][1] = _mm256_setzero_ps();
+        }
+        const uint8_t* band_base = w + (size_t) ((band / 2) * it) * tile_stride + (size_t) (band % 2) * tile;
+        for (int b = 0; b < it / 8; ++b) {
+            __m512i q512[8][NT];
+            prep_block_q512<NT>(a, b, q512);
+            const uint8_t* blk_base = band_base + (size_t) (8 * b) * tile_stride;
+            accum_band_block512<NT, SH, ROT>(tb, p, blk_base, tile, tile_stride, q512, a, b, facc0);
+            if (paired) accum_band_block512<NT, SH, ROT>(tb, p, blk_base + tile, tile, tile_stride, q512, a, b, facc1);
+        }
+        for (int t = 0; t < NT; ++t) {
+            _mm256_storeu_ps(out[t] + 16 * band, facc0[t][0]);
+            _mm256_storeu_ps(out[t] + 16 * band + 8, facc0[t][1]);
+            if (paired) {
+                _mm256_storeu_ps(out[t] + 16 * (band + 1), facc1[t][0]);
+                _mm256_storeu_ps(out[t] + 16 * (band + 1) + 8, facc1[t][1]);
+            }
+        }
+        band += paired ? 2 : 1;
+    }
+}
+
+template<int SH, int ROT>
+void stq_rows_sh512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                    int r1) {
     switch (nt) {
-        case 1: stq_rows_nt<1, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 2: stq_rows_nt<2, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 3: stq_rows_nt<3, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 4: stq_rows_nt<4, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 5: stq_rows_nt<5, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 6: stq_rows_nt<6, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 7: stq_rows_nt<7, SH>(n, w, n_in, a, out, r0, r1); break;
-        default: stq_rows_nt<8, SH>(n, w, n_in, a, out, r0, r1); break;
+        case 1: stq_rows_nt512<1, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
+        case 2: stq_rows_nt512<2, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
+        case 3: stq_rows_nt512<3, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
+        case 4: stq_rows_nt512<4, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
+        case 5: stq_rows_nt512<5, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
+        case 6: stq_rows_nt512<6, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
+        case 7: stq_rows_nt512<7, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
+        default: stq_rows_nt512<8, SH, ROT>(n, w, n_in, a, out, r0, r1); break;
     }
 }
 
@@ -117,10 +315,15 @@ void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int
 
 void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
                      int r1) {
-    const int sh = pair_tables512(n).share;
-    if (sh == 4) stq_rows_sh<4>(n, w, n_in, a, nt, out, r0, r1);
-    else if (sh == 2) stq_rows_sh<2>(n, w, n_in, a, nt, out, r0, r1);
-    else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1);
+    const int sh = odd_tables512(n).share;
+    const uint32_t rot = stq_pair_row(n).rot;
+    if (sh == 2) {
+        if (rot == 3) stq_rows_sh512<2, 3>(n, w, n_in, a, nt, out, r0, r1);
+        else stq_rows_sh512<2, 19>(n, w, n_in, a, nt, out, r0, r1);
+    } else {
+        if (rot == 3) stq_rows_sh512<1, 3>(n, w, n_in, a, nt, out, r0, r1);
+        else stq_rows_sh512<1, 19>(n, w, n_in, a, nt, out, r0, r1);
+    }
 }
 
 }  // namespace basalt::kernels::cpu::exl3_detail
