@@ -121,6 +121,28 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
     a.off = sum * kExl3Offset;
 }
 
+void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    for (int b = 0; b < n / kExl3Had; ++b) {
+        __m256 r[16];
+        for (int i = 0; i < 16; ++i)
+            r[i] = _mm256_mul_ps(_mm256_loadu_ps(x + b * kExl3Had + 8 * i), f16x8(suh_f16 + 2 * (b * kExl3Had + 8 * i)));
+        fwht128(r);
+        __m256 m = _mm256_andnot_ps(sign, r[0]);
+        for (int i = 1; i < 16; ++i) m = _mm256_max_ps(m, _mm256_andnot_ps(sign, r[i]));
+        const float amax = max8(m);
+        const bool live = amax >= kExl3MinAmax;
+        const __m256 inv = _mm256_set1_ps(live ? 32767.0f / amax : 0.0f);
+        a.d[b] = live ? amax / 32767.0f : 0.0f;
+        for (int kt = 0; kt < 8; ++kt) {
+            const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(r[2 * kt], inv));
+            const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(r[2 * kt + 1], inv));
+            const __m256i q16 = _mm256_packs_epi32(q0, q1);
+            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), _mm256_permute4x64_epi64(q16, 0xD8));
+        }
+    }
+}
+
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1) {
     for (int b = r0; b < r1; b += kExl3Had) {
         __m256 r[16];

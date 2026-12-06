@@ -81,6 +81,8 @@ struct Exl3Act {
 /// qp slot -> the tile input it holds.
 extern const uint8_t kExl3Slot[32];
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+/// STQ PAIR1 activation prep: populates `a.d` and `a.qi` (bit-exact with exl3_prep, skips unused EXL3 `a.qp`/`qs`/`off`).
+void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 /// out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the matrix's trellis.
 void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
                int r0, int r1);
@@ -173,6 +175,7 @@ void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int 
 void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 // the same values as the plain C++ in exl3_cpu.cpp
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
 // the PAIR1 rows (stq_rows), n the halfword count; the same floats as the scalar kernel
 void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);

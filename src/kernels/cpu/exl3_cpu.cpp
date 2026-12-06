@@ -206,6 +206,14 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
     a.off = sum * kExl3Offset;
 }
 
+void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    if (isa != Exl3Isa::scalar) {
+        exl3_detail::prep_stq_avx2(x, suh_f16, n, a);
+        return;
+    }
+    exl3_prep(isa, x, suh_f16, n, a);
+}
+
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) {
     if (isa != Exl3Isa::scalar) {
         exl3_detail::finish_avx2(v, svh_f16, r0, r1);
