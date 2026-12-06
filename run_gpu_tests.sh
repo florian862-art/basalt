@@ -79,7 +79,7 @@ run_speed() {
             --model '${model_in_ctr}' \
             --gpu ${GPU_ORDER} --gpu-mode split \
             -p 16384 -t conv,struct,prose --seed 42 \
-            -- --kv fp8 --spec 8 --draft-experts 64 --split-peer-fetch 0 \
+            -- --kv fp8 --spec 8 --draft-experts 64 \
                --vram-reserve-mib 256 --ram-reserve-mib 6144 \
                --pool-affinity auto --pool-workers 15
     "

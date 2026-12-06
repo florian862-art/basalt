@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdlib>
 
 namespace basalt::kernels {
@@ -23,20 +24,19 @@ void check(const char* what) {
 
 constexpr int kHad = cpu::kExl3Had;
 
-// PAIR1's two weights from one codeword: halfSumScaled(product & mask0), halfSumScaled(rotl(product, rot) & mask1);
-// halfSumScaled is f16(f16(lo) + f16(hi)) then * 4096 and one more f16 rounding, as the reference computes it.
-__device__ __forceinline__ uint16_t half_sum_scaled(uint32_t h) {
-    const float lo = __half2float(__ushort_as_half((unsigned short) (h & 0xffffu)));
-    const float hi = __half2float(__ushort_as_half((unsigned short) (h >> 16)));
-    const __half sum = __float2half_rn(lo + hi);
-    return __half_as_ushort(__float2half_rn(__half2float(sum) * 4096.0f));
-}
-// The two fp16 bits of a PAIR1 codeword, low half first.
+// The two fp16 bits of a PAIR1 codeword, low half first: halfSumScaled(product & mask0) and
+// halfSumScaled(rotl(product, rot) & mask1), computed in native fp16x2 (__hadd2 + __hmul2 by 4096.0h = 0x6c00).
+// Every PAIR1 mask caps each half's exponent to <= 0x0F (finite, small), so native fp16 RNE is exact and safe.
 __device__ __forceinline__ uint32_t pair_bits(uint32_t cw, uint32_t mult, uint32_t rot, uint32_t mask0, uint32_t mask1) {
     const uint32_t product = cw * mult;
-    const uint16_t w0 = half_sum_scaled(product & mask0);
-    const uint16_t w1 = half_sum_scaled(__funnelshift_l(product, product, (int) rot) & mask1);
-    return (uint32_t) w0 | ((uint32_t) w1 << 16);
+    const uint32_t h0 = product & mask0;
+    const uint32_t h1 = __funnelshift_l(product, product, (int) rot) & mask1;
+    const uint32_t lo = __byte_perm(h0, h1, 0x5410);
+    const uint32_t hi = __byte_perm(h0, h1, 0x7632);
+    const __half2 sum = __hadd2(*(const __half2*) &lo, *(const __half2*) &hi);
+    const __half2 scale = __halves2half2(__ushort_as_half(0x6c00u), __ushort_as_half(0x6c00u));
+    const __half2 w = __hmul2(sum, scale);
+    return *(const uint32_t*) &w;
 }
 
 // PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64).
@@ -117,7 +117,21 @@ __device__ __forceinline__ void states8(const uint32_t* __restrict__ tile, int l
     const int e0 = step_end_of<K2, N>(8 * lane - 1);   // the bit before step 8 lane
     constexpr int kEnd[8] = {step_end_of<K2, N>(0), step_end_of<K2, N>(1), step_end_of<K2, N>(2), step_end_of<K2, N>(3),
                              step_end_of<K2, N>(4), step_end_of<K2, N>(5), step_end_of<K2, N>(6), step_end_of<K2, N>(7)};
-    if constexpr (kEnd[7] - kEnd[0] + 16 <= 32) {
+    if constexpr (N > 0) {
+        // PAIR1 uses only the four odd steps 1, 3, 5, 7: one 32-bit window covers up to N = 40 (vs 34 for all 8).
+        if constexpr (kEnd[7] - kEnd[1] + 16 <= 32) {
+            const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
+#pragma unroll
+            for (int i = 1; i < 8; i += 2) st[i] = (v >> (kEnd[7] - kEnd[i])) & 0xffffu;
+        } else {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint32_t v = window32<K2, N>(tile, e0 + kEnd[4 * g + 3]);
+                st[4 * g + 1] = (v >> (kEnd[4 * g + 3] - kEnd[4 * g + 1])) & 0xffffu;
+                st[4 * g + 3] = v & 0xffffu;
+            }
+        }
+    } else if constexpr (kEnd[7] - kEnd[0] + 16 <= 32) {
         const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
 #pragma unroll
         for (int i = 0; i < 8; ++i) st[i] = (v >> (kEnd[7] - kEnd[i])) & 0xffffu;
@@ -143,9 +157,10 @@ __device__ __forceinline__ void states8(const uint32_t* __restrict__ tile, int l
 template<int K2, int N = 0>
 struct LaneWin {
     static constexpr int W = tile_words<K2, N>();
-    static constexpr int kind = step_end_of<K2, N>(7) - step_end_of<K2, N>(0) + 16 <= 32 ? 1
-                              : (step_end_of<K2, N>(3) - step_end_of<K2, N>(0) + 16 <= 32 &&
-                                 step_end_of<K2, N>(7) - step_end_of<K2, N>(4) + 16 <= 32) ? 2 : 3;
+    static constexpr int first_step = N > 0 ? 1 : 0;
+    static constexpr int kind = step_end_of<K2, N>(7) - step_end_of<K2, N>(first_step) + 16 <= 32 ? 1
+                              : (step_end_of<K2, N>(3) - step_end_of<K2, N>(first_step) + 16 <= 32 &&
+                                 step_end_of<K2, N>(7) - step_end_of<K2, N>(4 + first_step) + 16 <= 32) ? 2 : 3;
     static constexpr int NW = kind == 1 ? 2 : kind == 2 ? 4 : 6;   // words a lane reads per tile
     int idx[NW];
     int sh[2];
@@ -174,15 +189,25 @@ struct LaneWin {
     __device__ __forceinline__ void states(const uint32_t (&w)[NW], uint32_t (&st)[8]) const {
         if constexpr (kind == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
+            if constexpr (N > 0) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) st[i] = field16(v, step_end_of<K2, N>(7) - step_end_of<K2, N>(i));
+                for (int i = 1; i < 8; i += 2) st[i] = field16(v, step_end_of<K2, N>(7) - step_end_of<K2, N>(i));
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) st[i] = field16(v, step_end_of<K2, N>(7) - step_end_of<K2, N>(i));
+            }
         } else if constexpr (kind == 2) {
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
                 const uint32_t v = __funnelshift_r(w[2 * g], w[2 * g + 1], sh[g]);
+                if constexpr (N > 0) {
+                    st[4 * g + 1] = field16(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + 1));
+                    st[4 * g + 3] = field16(v, 0);
+                } else {
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    st[4 * g + i] = field16(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + i));
+                    for (int i = 0; i < 4; ++i)
+                        st[4 * g + i] = field16(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + i));
+                }
             }
         } else {
 #pragma unroll
@@ -670,15 +695,17 @@ __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
     exl3_dequant_stage<K2, N>(M, idx % M.nkb, idx / M.nkb);
 }
 
-// the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory
+// the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory (per device)
 template<int K2, int N>
 void set_smem() {
-    static bool done = false;
-    if (done) return;
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    static std::atomic<uint64_t> done_mask{0};
+    if (dev >= 0 && dev < 64 && (done_mask.load(std::memory_order_acquire) & (1ull << dev))) return;
     (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) kDqSmem);
     check("exl3 dequantizer shared memory");
-    done = true;
+    if (dev >= 0 && dev < 64) done_mask.fetch_or(1ull << dev, std::memory_order_release);
 }
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)

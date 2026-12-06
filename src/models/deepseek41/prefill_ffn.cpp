@@ -51,6 +51,13 @@ constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
+constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
+
+struct alignas(32) StqFusedPlan {
+    unsigned long long ptr;
+    int32_t start[2];
+    int32_t ng;
+};
 
 inline bool is_exl3_type(int t) {
     return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
@@ -128,11 +135,13 @@ public:
     bool init(std::string& err) {
         core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
+        all_stq_ = !m_.pack().experts.empty();
         for (const ExpertLayer& e : m_.pack().experts) {
             if (layer_is_exl3(e)) {
                 has_stq_ = true;
                 continue;
             }
+            all_stq_ = false;
             if (!mmq::fits(e.gu_type, 2 * g_.n_ff_exp) || !mmq::fits(e.d_type, g_.n_embd)) {
                 err = "deepseek41: the prompt MMQ path does not cover an expert format of this pack";
                 return false;
@@ -167,7 +176,10 @@ public:
             ok = dev(lora_sc_, (size_t) kSharedRows * (size_t) r * sizeof(float));
         }
         if (ok && has_stq_) {
-            ok = ok && dev(tok_all_, E * 4);
+            ok = ok && dev(tok_all_, E * 4) &&
+                 dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
+                 dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
+                 pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan));
             for (int i = 0; i < 2; ++i) {
                 ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
                      dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
@@ -182,10 +194,11 @@ public:
             ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
                  cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
         }
+        const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
         for (int i = 0; i < 2; ++i) {
             Stage& b = stage_[i];
             b.host = host.stage[i];
-            ok = ok && dev(b.blobs, slot_ * kStageExperts) && dev(b.tok, R * 4) &&
+            ok = ok && dev(b.blobs, slot_ * stage_cap) && dev(b.tok, R * 4) &&
                  dev(b.w_gu, kStageExperts * sizeof(void*)) && dev(b.w_dn, kStageExperts * sizeof(void*)) &&
                  pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
                  cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
@@ -605,7 +618,6 @@ private:
             cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         }
-        cudaEventRecord(h_done_[buf], st);
         if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
             err = "deepseek41: cublasSetStream failed in STQ prefill";
             return false;
@@ -651,6 +663,23 @@ private:
                 cudaEventRecord(B.copied, copy_);
                 blob_dev = B.blobs;
             }
+            // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
+            // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
+            if (ne <= kStqFusedRows) {
+                if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
+                const size_t pslot = (size_t) buf * (size_t) NE + i;
+                StqFusedPlan& hp = h_fused_plan_[pslot];
+                hp.ptr = (unsigned long long) blob_dev;
+                hp.start[0] = 0;
+                hp.start[1] = (int32_t) ne;
+                hp.ng = 1;
+                StqFusedPlan* dp = stq_fused_plan_ + pslot;
+                cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
+                kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
+                                             stq_fused_scr_, rows_, st, 1, limit);
+                if (staged) cudaEventRecord(staged->done, st);
+                continue;
+            }
             const int d = (int) (stq_dq_seq_++ & 1);
             if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
             cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
@@ -680,6 +709,7 @@ private:
             }
             cudaEventRecord(dq_free_[d], st);
         }
+        cudaEventRecord(h_done_[buf], st);
         if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
             cudaStreamSynchronize(copy_);
             cudaStreamSynchronize(dq_st_);
@@ -1422,11 +1452,13 @@ private:
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     uint8_t* act_ = nullptr;
     basalt::prefill::mmq::Context ctx_;
-    bool has_stq_ = false;
+    bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
     cudaEvent_t dq_done_[2] = {nullptr, nullptr}, dq_free_[2] = {nullptr, nullptr};
+    void* stq_fused_scr_ = nullptr;
+    StqFusedPlan *stq_fused_plan_ = nullptr, *h_fused_plan_ = nullptr;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
 };
 
