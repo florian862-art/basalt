@@ -592,7 +592,7 @@ int main() {
                 if (ok2) {
                     const uint64_t uniform_vram = (uint64_t) kV8Layers * 24ull * ((L_hi.bytes + 255) / 256 * 256);
                     const uint64_t actual_vram = tier2.slots_by_card()[0].bytes;
-                    // 2-class sizing saves VRAM compared to uniform max_blob slots (19 big + 5 small per layer)
+                    // Multi-class sizing saves VRAM compared to uniform max_blob slots (17 big + 7 small per layer)
                     CHECK(actual_vram < uniform_vram);
                     auto check_all_vram_bytes = [&]() {
                         std::vector<uint8_t> buf(L_hi.bytes);
@@ -676,6 +676,154 @@ int main() {
                     check_all_vram_bytes();
                     std::printf("expert_tier_test: v8 2-class VRAM cache ok (vram=%llu < uniform=%llu)\n",
                                 (unsigned long long) actual_vram, (unsigned long long) uniform_vram);
+                }
+            }
+            // v8 3-class VRAM cache (Q8_0 > Q6_K > Q4_K) with layer_weights, multi-hop keep_hottest() augmenting
+            // chains across partial lends, and byte-exact data integrity
+            {
+                constexpr int kQ8_0 = 8, k3Layers = 6;
+                const kernels::NativeExpertLayout L_xl = kernels::native_expert_layout(kQ8_0, kQ8_0, kDim, kDim);
+                const kernels::NativeExpertLayout L_md = kernels::native_expert_layout(kQ6K, kQ6K, kDim, kDim);
+                const kernels::NativeExpertLayout L_sm = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+                CHECK(L_xl.bytes > L_md.bytes && L_md.bytes > L_sm.bytes);
+                const uint64_t a_xl = (L_xl.bytes + 255) / 256 * 256;
+                const uint64_t a_md = (L_md.bytes + 255) / 256 * 256;
+                const uint64_t a_sm = (L_sm.bytes + 255) / 256 * 256;
+                const std::string v3_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_v8_3class.bin";
+                std::vector<uint8_t> v3_data;
+                std::vector<core::ExpertTierSpec::Layer> v3_layers(k3Layers);
+                Lcg rng3{67890};
+                for (int l = 0; l < k3Layers; ++l) {
+                    auto& ly = v3_layers[(size_t) l];
+                    ly.gu_type = kQ8_0;
+                    ly.d_type = kQ8_0;
+                    ly.offset = v3_data.size();
+                    ly.blob_bytes = L_xl.bytes;
+                    ly.expert_gu_type.resize(kExperts);
+                    ly.expert_up_type.resize(kExperts);
+                    ly.expert_d_type.resize(kExperts);
+                    ly.expert_offset.resize(kExperts);
+                    ly.expert_bytes.resize(kExperts);
+                    uint64_t rel = 0;
+                    for (int e = 0; e < kExperts; ++e) {
+                        // 6 XL (e=0..5), 10 MD (e=6..15), 32 SM (e=16..47)
+                        const int ty = e < 6 ? kQ8_0 : (e < 16 ? kQ6K : kQ4K);
+                        const uint64_t sz = e < 6 ? L_xl.bytes : (e < 16 ? L_md.bytes : L_sm.bytes);
+                        ly.expert_gu_type[(size_t) e] = ty;
+                        ly.expert_up_type[(size_t) e] = ty;
+                        ly.expert_d_type[(size_t) e] = ty;
+                        ly.expert_offset[(size_t) e] = rel;
+                        ly.expert_bytes[(size_t) e] = sz;
+                        const size_t base = v3_data.size();
+                        v3_data.resize(base + (size_t) sz);
+                        for (size_t i = 0; i < (size_t) sz; ++i) v3_data[base + i] = (uint8_t) rng3.next();
+                        rel += sz;
+                    }
+                }
+                {
+                    std::ofstream f(v3_path, std::ios::binary | std::ios::trunc);
+                    f.write((const char*) v3_data.data(), (std::streamsize) v3_data.size());
+                }
+                const int v3_fd = platform::open_fd_utf8(v3_path);
+                CHECK(v3_fd >= 0);
+                if (v3_fd >= 0) {
+                    core::ExpertTierSpec s3;
+                    s3.area = "basalt test";
+                    s3.name = "test-v8-3class";
+                    s3.n_layers = k3Layers;
+                    s3.n_expert = kExperts;
+                    s3.top_k = 4;
+                    s3.n_embd = kDim;
+                    s3.n_ff = kDim;
+                    s3.layers = v3_layers;
+                    s3.path = v3_path;
+                    s3.fd = v3_fd;
+                    s3.range = core::FileRange(v3_path, 0, v3_data.size());
+                    s3.diag_tier_ram = kExperts;
+                    s3.diag_tier_vram = 24;
+                    s3.layer_weights = {1.25f, 1.25f, 1.0f, 1.0f, 0.75f, 0.75f};
+                    s3.victim_half_life = 64;
+                    s3.lend_segment = 2ull << 20;
+                    core::ExpertTier tier3(s3);
+                    core::LoadPlan plan3;
+                    core::ExpertTier::Reserve res3;
+                    bool ok3 = tier3.open(res3, h_rows, plan3, err);
+                    if (ok3) {
+                        core::Loader loader3;
+                        ok3 = loader3.run(plan3, err) && tier3.attach(err);
+                    }
+                    if (!ok3) std::fprintf(stderr, "v8 3-class: %s\n", err.c_str());
+                    CHECK(ok3);
+                    if (ok3) {
+                        const uint64_t uniform_3 = (uint64_t) k3Layers * 24ull * a_xl;
+                        // Best possible 2-class packing for N=24 (16 > SM + 3 slack = 19 XL + 5 SM, or 9 XL + 15 MD)
+                        const uint64_t best_2class_per_layer = std::min(19ull * a_xl + 5ull * a_sm, 9ull * a_xl + 15ull * a_md);
+                        const uint64_t two_class_3 = (uint64_t) k3Layers * best_2class_per_layer;
+                        const uint64_t actual_3 = tier3.slots_by_card()[0].bytes;
+                        CHECK(actual_3 < two_class_3 && two_class_3 < uniform_3);
+                        auto check_3class_bytes = [&]() {
+                            std::vector<uint8_t> buf(L_xl.bytes);
+                            for (int l = 0; l < k3Layers; ++l) {
+                                const auto& ly = v3_layers[(size_t) l];
+                                for (int e = 0; e < kExperts; ++e) {
+                                    const core::ExpertTier::Source src = tier3.locate(l, e);
+                                    if (!src.dev) continue;
+                                    const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                    const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                    CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                    CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                }
+                            }
+                        };
+                        check_3class_bytes();
+                        // Churn all 3 size classes (putting small/mid experts into larger slots too) to stress
+                        // multi-hop augmenting chains during partial lend() / keep_hottest().
+                        Lcg r3{54321};
+                        for (int t = 0; t < 200; ++t) {
+                            tier3.begin_token(1);
+                            for (int l = 0; l < k3Layers; ++l) {
+                                int32_t ids[4];
+                                int n = 0;
+                                while (n < 4) {
+                                    const int32_t e = (int32_t) (r3.next() % kExperts);
+                                    bool dup = false;
+                                    for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                                    if (!dup) ids[n++] = e;
+                                }
+                                core::ExpertTier::Lookup lk;
+                                CHECK(tier3.lookup(l, ids, 4, lk, err));
+                                if (tier3.fetch(l, lk) > 0) tier3.await_fetch(nullptr);
+                                tier3.promote(l, lk);
+                                tier3.mark_gap(nullptr);
+                                tier3.pump(l, 4);
+                            }
+                        }
+                        tier3.settle();
+                        check_3class_bytes();
+                        if (core::vmm::supported()) {
+                            size_t fb = 0, tb = 0;
+                            core::gpu_mem_info(&fb, &tb);
+                            if (tier3.lend(fb + (actual_3 / 3))) {
+                                check_3class_bytes();
+                                // Second shrink on top of first shrink to exercise tighter prefix classes
+                                core::gpu_mem_info(&fb, &tb);
+                                if (tier3.lend(fb + s3.lend_segment)) check_3class_bytes();
+                                CHECK(tier3.reclaim(err, /*restore_lent=*/true));
+                                tier3.settle();
+                                check_3class_bytes();
+                            }
+                        }
+                        const int64_t slots_3 = tier3.slots();
+                        tier3.lend_all();
+                        CHECK(tier3.slots() == 0);
+                        CHECK(tier3.reclaim(err, /*restore_lent=*/true));
+                        tier3.settle();
+                        CHECK(tier3.slots() == slots_3);
+                        check_3class_bytes();
+                        std::printf("expert_tier_test: v8 3-class VRAM cache ok (vram=%llu < 2class=%llu < uniform=%llu)\n",
+                                    (unsigned long long) actual_3, (unsigned long long) two_class_3, (unsigned long long) uniform_3);
+                    }
+                    platform::close_fd(v3_fd);
                 }
             }
             cudaFreeHost(h_rows);

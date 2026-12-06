@@ -479,17 +479,22 @@ private:
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0) const;
-    /// Byte capacity of a main-card slot (exact 2-class size when base_cap_ is active, else layer max blob_bytes).
+    /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
     std::vector<int64_t> base_counts_for(int64_t per_layer, bool allow_weighted) const;
-    /// Plans a 2-class (small + big) VRAM slot split for a v8 mixed-rate layer with `N` slots; falls back to uniform.
-    void plan_layer_2class(int layer, int64_t N, uint64_t& small_cap, int64_t& n_small, int64_t& n_big) const;
-    /// Total 256B-aligned VRAM bytes of a 2-class base arena with `per_layer` average slots per layer.
+    /// One capacity class of a v8 mixed-rate layer's base VRAM slots (256B-aligned `cap`, `count` slots).
+    struct SlotClass {
+        uint64_t cap = 0;
+        int64_t count = 0;
+    };
+    /// Plans a multi-class VRAM slot split for a v8 mixed-rate layer with `N` slots; falls back to uniform {{max_b, N}}.
+    void plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
+    /// Total 256B-aligned VRAM bytes of a multi-class base arena with `per_layer` average slots per layer.
     uint64_t tiered_base_bytes(int64_t per_layer) const;
     /// True iff any layer in this tier has per-expert v8 sizes.
     bool any_per_expert() const;
-    /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under 2-class sizing.
+    /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
@@ -509,10 +514,8 @@ private:
     /// With a segmented arena: [base slot] its place in the arena, each layer's k-th slot at depth (k + 1/2) / base_n, so
     /// cutting the arena's tail leaves every layer a prefix of its slots in proportion to its share. Empty: the slot's own.
     std::vector<int32_t> phys_;
-    /// [base slot] byte capacity of each base slot when 2-class mixed-rate VRAM sizing is active (empty = uniform max_blob).
+    /// [base slot] byte capacity of each base slot when multi-class mixed-rate VRAM sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> base_cap_;
-    /// [layer] small-class capacity when 2-class VRAM sizing is active (0 = uniform layer).
-    std::vector<uint64_t> layer_small_cap_;
     /// With a segmented arena: [layer] its base slots mapped now (a prefix); empty without one (all of base_n).
     std::vector<int64_t> live_;
     int64_t live_n(int layer) const { return live_.empty() ? base_n(layer) : live_[(size_t) layer]; }
