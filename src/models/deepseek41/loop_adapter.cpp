@@ -625,7 +625,100 @@ bool ds41_loop_parse_host(const std::string& path_in, int expected_n_layers, DsL
             if (ll.wo_a.present) out.lora_rank = std::max(out.lora_rank, ll.wo_a.rank);
         }
     }
+
+    // Deterministic 64-bit FNV-1a content fingerprint over canonical metadata and all parsed FP32 tensors.
+    auto fnv_bytes = [](uint64_t& h, const void* data, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    };
+    auto fnv_i32 = [&](uint64_t& h, int32_t v) { fnv_bytes(h, &v, sizeof v); };
+    auto fnv_f32 = [&](uint64_t& h, float v) {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof u);
+        if (u == 0x80000000u) u = 0;   // normalize -0.0f
+        fnv_bytes(h, &u, sizeof u);
+    };
+    auto fnv_vec = [&](uint64_t& h, const std::vector<float>& vec) {
+        const uint64_t sz = (uint64_t) vec.size();
+        fnv_bytes(h, &sz, sizeof sz);
+        if (!vec.empty()) fnv_bytes(h, vec.data(), vec.size() * sizeof(float));
+    };
+    uint64_t fp = 14695981039346656037ull;
+    fnv_i32(fp, out.core_start);
+    fnv_i32(fp, out.core_end);
+    fnv_i32(fp, out.passes);
+    fnv_i32(fp, out.hidden);
+    fnv_i32(fp, out.hc_mult);
+    fnv_i32(fp, out.entry_rank);
+    fnv_i32(fp, out.lora_rank);
+    fnv_f32(fp, out.lora_scale);
+    fnv_i32(fp, out.control ? 1 : 0);
+    for (const auto& [q, e] : out.entries) {
+        fnv_i32(fp, q);
+        fnv_i32(fp, e.rank);
+        fnv_i32(fp, e.is_zero ? 1 : 0);
+        fnv_vec(fp, e.gs);
+        fnv_vec(fp, e.gm);
+        fnv_vec(fp, e.a);
+        fnv_vec(fp, e.b);
+    }
+    int part_id = 0;
+    for (const auto* part : {&out.core_lora, &out.coda_lora}) {
+        fnv_i32(fp, part_id++);
+        for (const auto& [L, ll] : *part) {
+            fnv_i32(fp, L);
+            const DsLoRAPairHost* pairs[] = {&ll.wq_a, &ll.wq_b, &ll.wkv, &ll.wo_b, &ll.sh_w1, &ll.sh_w3, &ll.sh_w2};
+            for (const DsLoRAPairHost* p : pairs) {
+                fnv_i32(fp, p->present ? 1 : 0);
+                if (p->present) {
+                    fnv_i32(fp, p->in_dim);
+                    fnv_i32(fp, p->out_dim);
+                    fnv_i32(fp, p->rank);
+                    fnv_vec(fp, p->a);
+                    fnv_vec(fp, p->b);
+                }
+            }
+            fnv_i32(fp, ll.wo_a.present ? 1 : 0);
+            if (ll.wo_a.present) {
+                fnv_i32(fp, ll.wo_a.n_groups);
+                fnv_i32(fp, ll.wo_a.group_in);
+                fnv_i32(fp, ll.wo_a.group_out);
+                fnv_i32(fp, ll.wo_a.rank);
+                fnv_vec(fp, ll.wo_a.a);
+                fnv_vec(fp, ll.wo_a.b);
+            }
+        }
+    }
+    out.fingerprint = fp;
     return true;
+}
+
+std::string ds41_loop_state_identity(const DsLoopBundleHost& h, int run_passes, const DsLoopRuntimeCfg& cfg) {
+    if (run_passes < 2 && !h.control) return {};
+    auto hex_f32 = [](float v) {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof u);
+        if (u == 0x80000000u) u = 0;
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "%08x", u);
+        return std::string(buf);
+    };
+    char head[64];
+    std::snprintf(head, sizeof head, "loop_ds41_v1 fp=%016llx passes=%d",
+                  (unsigned long long) h.fingerprint, run_passes);
+    std::string id(head);
+    if (cfg.lora_scale_mult != 1.0f) id += " scale=" + hex_f32(cfg.lora_scale_mult);
+    const bool cd_on = run_passes >= 2 &&
+                       (cfg.cd_omega != 0.0f ||
+                        (cfg.cd_decay_end > cfg.cd_decay_start && cfg.cd_min_omega != 0.0f) ||
+                        (std::isfinite(cfg.cd_answer_omega) && cfg.cd_answer_omega != 0.0f));
+    if (cd_on) {
+        id += " cd=" + hex_f32(cfg.cd_omega) + "," + std::to_string(cfg.cd_decay_start) + "," +
+              std::to_string(cfg.cd_decay_end) + "," + hex_f32(cfg.cd_min_omega);
+        if (std::isfinite(cfg.cd_answer_omega)) id += "," + hex_f32(cfg.cd_answer_omega);
+        if (cfg.think_end_id >= 0) id += ",t" + std::to_string(cfg.think_end_id);
+    }
+    return id;
 }
 
 }  // namespace basalt::models::deepseek41

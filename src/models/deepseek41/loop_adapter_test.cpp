@@ -846,6 +846,28 @@ void test_load_upload() {
         }
         ad2.free();
     }
+
+    // Verify deterministic ModelDesc::state_identity isolation (T=1 == stock empty; T=2 != T=3; omega & weight-sensitive).
+    {
+        basalt::models::deepseek41::DsLoopRuntimeCfg cfg0, cfg_cd;
+        cfg_cd.cd_omega = 0.25f;
+        cfg_cd.cd_decay_start = 6000;
+        cfg_cd.cd_decay_end = 14000;
+        const std::string id_t1 = basalt::models::deepseek41::ds41_loop_state_identity(h, 1, cfg0);
+        const std::string id_t2 = basalt::models::deepseek41::ds41_loop_state_identity(h, 2, cfg0);
+        const std::string id_t3 = basalt::models::deepseek41::ds41_loop_state_identity(h, 3, cfg0);
+        const std::string id_cd = basalt::models::deepseek41::ds41_loop_state_identity(h, 2, cfg_cd);
+        check(h.fingerprint != 0, "bundle fingerprint non-zero");
+        check(id_t1.empty(), "state_identity empty at T=1 (matches stock cache)");
+        check(!id_t2.empty() && id_t2 != id_t3, "state_identity distinct for T=2 vs T=3");
+        check(id_t2 != id_cd, "state_identity distinct for omega=0 vs omega=0.25");
+        DsLoopBundleHost h2;
+        check(ds41_loop_parse_host(dir.string(), 2, h2, err) && h2.fingerprint == h.fingerprint,
+              "bundle fingerprint deterministic across re-parse");
+        h2.fingerprint ^= 1ull;
+        check(basalt::models::deepseek41::ds41_loop_state_identity(h2, 2, cfg0) != id_t2,
+              "state_identity changes when adapter fingerprint changes");
+    }
     fs::remove_all(dir);
 }
 
