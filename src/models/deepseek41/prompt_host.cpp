@@ -2,6 +2,7 @@
 #include "models/deepseek41/prompt_host.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -19,10 +20,15 @@ namespace basalt::models::deepseek41 {
 
 uint64_t staged_stride(const ExpertLayer& e) {
     uint64_t unit = 1;
-    for (int t : {e.gu_type, e.d_type}) {
-        const uint64_t bs = ggml_type_size((ggml_type) t);
-        unit = unit / std::gcd(unit, bs) * bs;
-    }
+    auto take = [&](int t) {
+        // EXL3 / STQ-Trellis types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
+        const uint64_t bs = (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t))
+                                ? 256ull
+                                : (uint64_t) ggml_type_size((ggml_type) t);
+        if (bs > 1) unit = unit / std::gcd(unit, bs) * bs;
+    };
+    take(e.gu_type);
+    take(e.d_type);
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 

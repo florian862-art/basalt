@@ -52,6 +52,10 @@ struct ExpertTierSpec {
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
+        /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
+        std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
+        std::vector<uint64_t> expert_offset{}, expert_bytes{};
+        bool has_per_expert() const { return !expert_bytes.empty(); }
     };
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
@@ -394,7 +398,7 @@ private:
         uint8_t* dst;
         const uint8_t* src;
         uint8_t* home_to;
-        uint64_t bytes, off = 0, home_off = 0;
+        uint64_t bytes, home_bytes, off = 0, home_off = 0;
     };
     /// `in` on its way into the second card's `slot`, its pieces waiting for an idle bus; `out`, which held it, on its
     /// way to RAM place `place`: the slot's bytes out to `to` first, then `from` in.
@@ -402,7 +406,7 @@ private:
         int layer, in, out, slot, place;
         uint8_t* to;
         const uint8_t* from;
-        uint64_t bytes, out_off = 0, in_off = 0;
+        uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
@@ -439,6 +443,20 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
+    /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
+    bool has_per_expert(int layer) const;
+    /// The layer's exact expert bytes: the sum of a v8 layer's per-expert sizes, else the slot size times the count.
+    uint64_t layer_bytes(int layer) const;
+    /// The blob's exact bytes, relative offset inside the layer, and absolute offset in the pack file.
+    uint64_t blob_bytes_at(int layer, int e) const;
+    uint64_t blob_rel_off_at(int layer, int e) const;
+    uint64_t blob_off_at(int layer, int e) const;
+    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
+    uint8_t* ram_ptr(int layer, int e) const;
+    /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
+    /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
+    void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                           float* rows, bool reading);
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
@@ -527,7 +545,8 @@ private:
 
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
-    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (the last starts as the spare)
+    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
+    std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 all-in-RAM compact packing is active for this layer
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
@@ -547,6 +566,7 @@ private:
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
+    std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
     uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxRows rows of act_stride_
     size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)

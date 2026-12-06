@@ -2,7 +2,9 @@
 // (window ring, compressor, indexer, query path, sparse MQA, grouped output) with per-layer state owned here. With
 // gpu-mode split one instance runs one card: it allocates only its own layers' state, on that card's device.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -84,6 +86,18 @@ struct WindowPlan {
     int32_t tok[kLookupK];
 };
 static_assert(sizeof(ExpertPlan) <= 4 * kPutWords, "a token's plan fits one put_words launch");
+constexpr int kMaxPlanBuckets = 8;   // distinct (gu_type, d_type) buckets per v8 layer launch without aliasing
+constexpr size_t kPlanSlotBytes = (std::max(sizeof(ExpertPlan), sizeof(WindowPlan)) + 255) & ~(size_t) 255;
+
+inline bool is_exl3_type(int t) {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+inline bool layer_is_exl3(const ExpertLayer& el) {
+    if (is_exl3_type(el.gu_type)) return true;
+    for (int t : el.expert_gu_type)
+        if (is_exl3_type(t)) return true;
+    return false;
+}
 
 // Layer roles: the kv source whose compressed rows a layer reads (derived from ctxp::kSplitCuts so split cuts and
 // kv_source cannot drift), and the latest index source at or below it.
@@ -115,7 +129,8 @@ struct CardScratch {
     float *lora_sc = nullptr, *lora_sc_br = nullptr;
     // the experts' staging, made with the card's tier
     bool experts = false;
-    void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
+    bool has_exl3 = false, has_gguf = false, has_v8 = false;
+    void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
@@ -851,12 +866,22 @@ public:
         constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
         if (!sc_->experts) {   // the card's expert staging, once for every session
             CardScratch& c = *sc_;
-            constexpr size_t kPlanBytes = std::max(sizeof(ExpertPlan), sizeof(WindowPlan));
+            for (const ExpertLayer& el : m_.pack().experts) {
+                const bool ex = layer_is_exl3(el);
+                c.has_exl3 = c.has_exl3 || ex;
+                c.has_gguf = c.has_gguf || !ex;
+                c.has_v8 = c.has_v8 || el.has_per_expert();
+            }
+            const size_t plan_bytes = (size_t) (c.has_v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
+            size_t scr_bytes = kernels::native_expert_scratch_bytes(kRows, g_.n_ff_exp);
+            if (c.has_exl3)
+                scr_bytes = std::max(scr_bytes, kernels::exl3_expert_scratch_bytes(kRows, g_.n_embd, g_.n_ff_exp));
             c.share_g.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
-            if (!c.alloc(&c.ex_xq, kernels::native_q8_1_bytes(g_.n_embd, kMaxRows)) ||
-                !c.alloc(&c.ex_scr, kernels::native_expert_scratch_bytes(kRows, g_.n_ff_exp)) ||
-                !c.alloc((void**) &c.ex_rows, (size_t) kRows * g_.n_embd * 4) || !c.alloc(&c.ex_plan, kPlanBytes) ||
-                !c.alloc(&c.ex_plan2, kPlanBytes))
+            if ((c.has_gguf && !c.alloc(&c.ex_xq, kernels::native_q8_1_bytes(g_.n_embd, kMaxRows))) ||
+                (c.has_exl3 && !c.alloc(&c.ex_xf32, (size_t) kMaxRows * (size_t) g_.n_embd * sizeof(float))) ||
+                !c.alloc(&c.ex_scr, scr_bytes) ||
+                !c.alloc((void**) &c.ex_rows, (size_t) kRows * g_.n_embd * 4) || !c.alloc(&c.ex_plan, plan_bytes) ||
+                !c.alloc(&c.ex_plan2, plan_bytes))
                 return oom(err);
             // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
             // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
@@ -873,6 +898,7 @@ public:
             c.experts = true;
         }
         ex_xq_ = sc_->ex_xq;
+        ex_xf32_ = sc_->ex_xf32;
         ex_scr_ = sc_->ex_scr;
         ex_rows_ = sc_->ex_rows;
         ex_plan_ = sc_->ex_plan;
@@ -935,7 +961,8 @@ public:
     // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
     void stage_rows(int T, const float* x, void* stream) override {
         copy_rows(x, d_x_host_, T * g_.n_embd, stream);
-        kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+        if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+        if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
     }
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
@@ -972,14 +999,21 @@ public:
             return false;
         }
         const int n = g_.n_embd;
-        const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
-        if (L.bytes != el.blob_bytes) {
+        const bool per_expert = el.has_per_expert();
+        const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
+        const kernels::NativeExpertLayout L =
+            per_expert ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
+        if (!per_expert && L.bytes != el.blob_bytes) {
             err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        if (per_expert && peer) {
+            err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
+            return false;
+        }
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
@@ -1041,38 +1075,77 @@ public:
         }
 
         // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
-        const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
-            int ng = 0, ne = 0;
-            for (int i = 0; i < nu; ++i) {
-                if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
-                pl.ptr[ng] = (unsigned long long) lk.dev[i];
-                pl.start[ng] = ne;
-                for (int j = start[i]; j < start[i + 1]; ++j) {
-                    pl.dst[ne] = row[j];
-                    pl.tok[ne] = tok[j];
-                    ++ne;
-                }
-                ++ng;
-            }
-            pl.start[ng] = ne;
-            pl.ng[0] = ng;
-            entries = ne;
-            return ng;
-        };
-        const auto gpu_share = [&](const WindowPlan& pl, void* dev_plan, int ng, int ne) {
+        const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
+                                     int ne) {
             put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), stream);
             WindowPlan* dp = (WindowPlan*) dev_plan;
-            kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ng, ne,
-                                                   ex_xq_, ex_scr_, ex_rows_, stream);
+            kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
+                                                   dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
         };
-        WindowPlan plan;
-        int entries = 0;
-        const int nhits = make_plan(plan, false, entries);
-        if (nhits) gpu_share(plan, ex_plan_, nhits, entries);
-        if (n_fetched) {
-            const int ng = make_plan(plan, true, entries);
-            tier_->await_fetch(st);
-            gpu_share(plan, ex_plan2_, ng, entries);
+        const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
+            bool done[core::ExpertTier::kMaxK] = {};
+            int bucket = 0;
+            for (int i0 = 0; i0 < nu; ++i0) {
+                if (done[i0] || !lk.dev[i0] || lk.fetched[i0] != fetched) continue;
+                const int gu_t = el.gu_type_of(uniq[i0]), d_t = el.d_type_of(uniq[i0]);
+                WindowPlan pl{};
+                int ng = 0, ne = 0;
+                for (int i = i0; i < nu; ++i) {
+                    if (done[i] || !lk.dev[i] || lk.fetched[i] != fetched) continue;
+                    if (el.gu_type_of(uniq[i]) != gu_t || el.d_type_of(uniq[i]) != d_t) continue;
+                    done[i] = true;
+                    pl.ptr[ng] = (unsigned long long) lk.dev[i];
+                    pl.start[ng] = ne;
+                    for (int j = start[i]; j < start[i + 1]; ++j) {
+                        pl.dst[ne] = row[j];
+                        pl.tok[ne] = tok[j];
+                        ++ne;
+                    }
+                    ++ng;
+                }
+                pl.start[ng] = ne;
+                pl.ng[0] = ng;
+                if (bucket > 0 && bucket % kMaxPlanBuckets == 0) cudaStreamSynchronize(st);
+                void* slot_dev = (uint8_t*) dev_plan_base + (size_t) (bucket % kMaxPlanBuckets) * kPlanSlotBytes;
+                const kernels::NativeExpertLayout lb = kernels::native_expert_layout(gu_t, d_t, n, g_.n_ff_exp);
+                gpu_share_L(lb, pl, slot_dev, ng, ne);
+                ++bucket;
+            }
+        };
+        if (per_expert) {
+            dispatch_v8(false, ex_plan_);
+            if (n_fetched) {
+                tier_->await_fetch(st);
+                dispatch_v8(true, ex_plan2_);
+            }
+        } else {
+            const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
+                int ng = 0, ne = 0;
+                for (int i = 0; i < nu; ++i) {
+                    if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                    pl.ptr[ng] = (unsigned long long) lk.dev[i];
+                    pl.start[ng] = ne;
+                    for (int j = start[i]; j < start[i + 1]; ++j) {
+                        pl.dst[ne] = row[j];
+                        pl.tok[ne] = tok[j];
+                        ++ne;
+                    }
+                    ++ng;
+                }
+                pl.start[ng] = ne;
+                pl.ng[0] = ng;
+                entries = ne;
+                return ng;
+            };
+            WindowPlan plan;
+            int entries = 0;
+            const int nhits = make_plan(plan, false, entries);
+            if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
+            if (n_fetched) {
+                const int ng = make_plan(plan, true, entries);
+                tier_->await_fetch(st);
+                gpu_share_L(L, plan, ex_plan2_, ng, entries);
+            }
         }
         // the second card's fetched experts run once their copies land, long after these launches
         if (peer && !peer->run_fetched(err)) return false;
@@ -1138,15 +1211,22 @@ public:
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int K = g_.n_used;
+        const bool per_expert = el.has_per_expert();
+        const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
         const kernels::NativeExpertLayout L =
-            kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
-        if (L.bytes != el.blob_bytes) {
+            per_expert ? kernels::NativeExpertLayout{}
+                       : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+        if (!per_expert && L.bytes != el.blob_bytes) {
             err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        if (per_expert && peer) {
+            err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
+            return false;
+        }
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);
@@ -1185,59 +1265,97 @@ public:
 
         // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
         // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them
-        const auto make_plan = [&](ExpertPlan& pl, bool fetched) {
-            int m = 0;
-            for (int k = 0; k < K; ++k) {
-                if (!lk.dev[k] || lk.fetched[k] != fetched) continue;
-                pl.ptr[m] = (unsigned long long) lk.dev[k];
+        if (per_expert) {
+            const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
+                bool done[8] = {};
+                int bucket = 0;
+                for (int k0 = 0; k0 < K; ++k0) {
+                    if (done[k0] || !lk.dev[k0] || lk.fetched[k0] != fetched) continue;
+                    const int gu_t = el.gu_type_of(lk.experts[k0]), d_t = el.d_type_of(lk.experts[k0]);
+                    ExpertPlan pl{};
+                    int m = 0;
+                    for (int k = k0; k < K; ++k) {
+                        if (done[k] || !lk.dev[k] || lk.fetched[k] != fetched) continue;
+                        if (el.gu_type_of(lk.experts[k]) != gu_t || el.d_type_of(lk.experts[k]) != d_t) continue;
+                        done[k] = true;
+                        pl.ptr[m] = (unsigned long long) lk.dev[k];
+                        pl.start[m] = m;
+                        pl.dst[m] = k;
+                        pl.tok[m] = 0;
+                        ++m;
+                    }
+                    pl.start[m] = m;
+                    pl.ng[0] = m;
+                    void* slot_dev = (uint8_t*) dev_plan_base + (size_t) bucket * kPlanSlotBytes;
+                    put_words(&pl, slot_dev, (int) (sizeof(ExpertPlan) / 4), stream);
+                    ExpertPlan* dp = (ExpertPlan*) slot_dev;
+                    const kernels::NativeExpertLayout lb =
+                        kernels::native_expert_layout(gu_t, d_t, g_.n_embd, g_.n_ff_exp);
+                    kernels::native_expert_grouped_clamped(lb, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng,
+                                                           dp->dst, dp->tok, m, m, act_buf, ex_scr_, ex_rows_, stream);
+                    ++bucket;
+                }
+            };
+            dispatch_v8(false, ex_plan_);
+            if (n_fetched) {
+                tier_->await_fetch(st);
+                dispatch_v8(true, ex_plan2_);
+            }
+        } else {
+            const auto make_plan = [&](ExpertPlan& pl, bool fetched) {
+                int m = 0;
+                for (int k = 0; k < K; ++k) {
+                    if (!lk.dev[k] || lk.fetched[k] != fetched) continue;
+                    pl.ptr[m] = (unsigned long long) lk.dev[k];
+                    pl.start[m] = m;
+                    pl.dst[m] = k;
+                    pl.tok[m] = 0;
+                    ++m;
+                }
                 pl.start[m] = m;
-                pl.dst[m] = k;
-                pl.tok[m] = 0;
-                ++m;
-            }
-            pl.start[m] = m;
-            pl.ng[0] = m;
-            return m;
-        };
-        const int nhits = make_plan(*h_plan_, false);
-        const auto gpu_share = [&] {
-            copy_words(d_plan_host_, ex_plan_, (int) (sizeof(ExpertPlan) / 4), stream);
-            ExpertPlan* dp = (ExpertPlan*) ex_plan_;
-            kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
-                                                   dp->tok, nhits, nhits, ex_xq_, ex_scr_, ex_rows_, stream);
-        };
-        if (shared_out && nhits) {
-            cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
-            if (!exec) {
-                cudaGraph_t g = nullptr;
-                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-                    err = "deepseek41: cannot capture a layer's experts";
+                pl.ng[0] = m;
+                return m;
+            };
+            const int nhits = make_plan(*h_plan_, false);
+            const auto gpu_share = [&] {
+                copy_words(d_plan_host_, ex_plan_, (int) (sizeof(ExpertPlan) / 4), stream);
+                ExpertPlan* dp = (ExpertPlan*) ex_plan_;
+                kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
+                                                       dp->tok, nhits, nhits, act_buf, ex_scr_, ex_rows_, stream);
+            };
+            if (shared_out && nhits) {
+                cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
+                if (!exec) {
+                    cudaGraph_t g = nullptr;
+                    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                        err = "deepseek41: cannot capture a layer's experts";
+                        return false;
+                    }
+                    gpu_share();
+                    const cudaError_t ce = cudaStreamEndCapture(st, &g);
+                    const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
+                    if (g) cudaGraphDestroy(g);
+                    if (ci != cudaSuccess) {
+                        err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
+                        return false;
+                    }
+                }
+                if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
+                    err = "deepseek41: launching a layer's experts failed";
                     return false;
                 }
+            } else if (!shared_out && nhits) {
                 gpu_share();
-                const cudaError_t ce = cudaStreamEndCapture(st, &g);
-                const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
-                if (g) cudaGraphDestroy(g);
-                if (ci != cudaSuccess) {
-                    err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
-                    return false;
-                }
             }
-            if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
-                err = "deepseek41: launching a layer's experts failed";
-                return false;
+            if (n_fetched) {
+                ExpertPlan plan2;
+                make_plan(plan2, true);
+                tier_->await_fetch(st);
+                put_words(&plan2, ex_plan2_, (int) (sizeof(ExpertPlan) / 4), stream);
+                ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
+                kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
+                                                       dp->tok, n_fetched, n_fetched, act_buf, ex_scr_, ex_rows_, stream);
             }
-        } else if (!shared_out && nhits) {
-            gpu_share();
-        }
-        if (n_fetched) {
-            ExpertPlan plan2;
-            make_plan(plan2, true);
-            tier_->await_fetch(st);
-            put_words(&plan2, ex_plan2_, (int) (sizeof(ExpertPlan) / 4), stream);
-            ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
-            kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, n_fetched,
-                                                   n_fetched, ex_xq_, ex_scr_, ex_rows_, stream);
         }
         // the second card's fetched experts run once their copies land, long after these launches
         if (peer && !peer->run_fetched(err)) return false;
@@ -1386,7 +1504,7 @@ private:
     void *xq_ = nullptr, *xq2_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
     std::shared_ptr<void> iws_hold_;   // the card's shared workspace iws_ points into
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
-    void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr;
+    void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_xf32_ = nullptr, *ex_scr_ = nullptr;
     void* ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
     ExpertPlan* h_plan_ = nullptr;
