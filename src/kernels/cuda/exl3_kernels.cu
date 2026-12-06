@@ -248,6 +248,11 @@ __global__ void exl3_copy_kernel(const float* __restrict__ x, float* __restrict_
     if (i < n) y[i] = x[i];
 }
 
+__global__ void exl3_copy_f4_kernel(const float4* __restrict__ x, float4* __restrict__ y, long long n4) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) y[i] = x[i];
+}
+
 // The group whose entries [grp_start[g], grp_start[g + 1]) hold e, or -1.
 __device__ __forceinline__ int group_of(const int32_t* __restrict__ grp_start, int ng, int e) {
     if (ng <= 0 || e < grp_start[0] || e >= grp_start[ng]) return -1;
@@ -469,26 +474,52 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
 #pragma unroll 1
     for (int b = b0; b < b1; ++b) {
         const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * tile_stride<K2, N>();
-        uint32_t w[8][LW::NW];
-        uint2 h[8], l[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-#pragma unroll
-            for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(tb + i * tile_stride<K2, N>() + lw.idx[j]);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            h[i] = __ldg(xh + 32 * b + 4 * i);
-            if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
-        }
         const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
         float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+        if constexpr (N > 0) {
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * tile_stride<K2, N>();
+                uint32_t w[4][LW::NW];
+                uint2 h[4], l[4];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            uint32_t st[8], a[4];
-            lw.states(w[i], st);
-            tile_frag<K2, N>(st, a);
-            mma16816(dh, a, h[i].x, h[i].y);
-            if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + i * tile_stride<K2, N>() + lw.idx[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                    if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t st[8], a[4];
+                    lw.states(w[i], st);
+                    tile_frag<K2, N>(st, a);
+                    mma16816(dh, a, h[i].x, h[i].y);
+                    if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                }
+            }
+        } else {
+            uint32_t w[8][LW::NW];
+            uint2 h[8], l[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(tb + i * tile_stride<K2, N>() + lw.idx[j]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                h[i] = __ldg(xh + 32 * b + 4 * i);
+                if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint32_t st[8], a[4];
+                lw.states(w[i], st);
+                tile_frag<K2, N>(st, a);
+                mma16816(dh, a, h[i].x, h[i].y);
+                if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+            }
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -567,7 +598,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
 }
 
 template<int K2, int N, int NWARP>
-__global__ void __launch_bounds__(32 * NWARP) exl3_rows_kernel(RowsArgs a) {
+__global__ void __launch_bounds__(32 * NWARP, N > 0 ? (NWARP == 5 ? 6 : 4) : 1) exl3_rows_kernel(RowsArgs a) {
     __shared__ float part[NWARP][8][16];
     exl3_rows_stage<K2, N, NWARP>(a, blockIdx.x, blockIdx.y, part);
 }
@@ -984,7 +1015,7 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         ++n_active;
         total += buckets[bi].count;
     }
-    if (n_active <= 1 || n_active > kMaxPairV8Buckets || total <= 0) return false;
+    if (n_active < 1 || n_active > kMaxPairV8Buckets || total <= 0) return false;
     PairV8Args a{};
     a.grp_ptr = grp_ptr;
     a.grp_start = grp_start;
@@ -1091,7 +1122,13 @@ size_t exl3_expert_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff) {
 
 void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    exl3_copy_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, y, (long long) n);
+    if ((((uintptr_t) x | (uintptr_t) y) & 15u) == 0 && (n & 3) == 0) {
+        const long long n4 = (long long) (n >> 2);
+        exl3_copy_f4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const float4*) x, (float4*) y, n4);
+    } else {
+        exl3_copy_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, y, (long long) n);
+    }
     check("exl3_copy_rows");
 }
 

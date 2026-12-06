@@ -47,7 +47,7 @@
 namespace basalt::models::deepseek41 {
 namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
-constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
+constexpr int kStepTailTokens = 128;    // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
