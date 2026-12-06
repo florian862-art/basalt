@@ -24,19 +24,25 @@ void check(const char* what) {
 
 constexpr int kHad = cpu::kExl3Had;
 
-// The two fp16 bits of a PAIR1 codeword, low half first: halfSumScaled(product & mask0) and
-// halfSumScaled(rotl(product, rot) & mask1), computed in native fp16x2 (__hadd2 + __hmul2 by 4096.0h = 0x6c00).
-// Every PAIR1 mask caps each half's exponent to <= 0x0F (finite, small), so native fp16 RNE is exact and safe.
-__device__ __forceinline__ uint32_t pair_bits(uint32_t cw, uint32_t mult, uint32_t rot, uint32_t mask0, uint32_t mask1) {
+// The two fp16 weights of a PAIR1 codeword, low half first, scaled by 4096.0h (0x6c00) into normal fp16 range so
+// HMMA never hits FP16 subnormal inputs (e == 0 happens on ~25% of halves before scaling).
+// All 21 PAIR1 rates have rot in {3, 19}; pre-swapping mask1's 16-bit halves for rot == 19 collapses all rates to
+// an immediate rot = 3 because __hadd2(lo, hi) is commutative in the two halves.
+__device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
-    const uint32_t h1 = __funnelshift_l(product, product, (int) rot) & mask1;
+    const uint32_t h1 = __funnelshift_l(product, product, 3) & mask1_rot3;
     const uint32_t lo = __byte_perm(h0, h1, 0x5410);
     const uint32_t hi = __byte_perm(h0, h1, 0x7632);
     const __half2 sum = __hadd2(*(const __half2*) &lo, *(const __half2*) &hi);
     const __half2 scale = __halves2half2(__ushort_as_half(0x6c00u), __ushort_as_half(0x6c00u));
     const __half2 w = __hmul2(sum, scale);
     return *(const uint32_t*) &w;
+}
+
+__device__ __forceinline__ uint32_t pair_bits(uint32_t cw, uint32_t mult, uint32_t rot, uint32_t mask0, uint32_t mask1) {
+    const uint32_t m1 = rot == 19 ? ((mask1 >> 16) | (mask1 << 16)) : mask1;
+    return pair_bits_rot3(cw, mult, mask0, m1);
 }
 
 // PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64).
@@ -67,6 +73,9 @@ constexpr PairRow kPairRows[21] = {
     {0xE2C7FC0Du, 19, 0x8F408FA0, 0x8F118FC9u},   // n64
 };
 __host__ __device__ constexpr PairRow pair_row(int n) { return kPairRows[(n - 24) / 2]; }
+__host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
+    return p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
+}
 
 // the bit just past step t's last bit (cpu::exl3_step_end)
 __host__ __device__ constexpr int step_end(int k2, int t) {
@@ -285,7 +294,6 @@ __device__ __forceinline__ void split128(float v, float* smax, const ActRef& a, 
     float m = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    __syncthreads();   // smax may still be read by an earlier call
     if (lane == 0) smax[warp] = m;
     __syncthreads();
     const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
@@ -430,9 +438,10 @@ template<int K2, int N = 0>
 __device__ __forceinline__ void tile_frag(const uint32_t (&st)[8], uint32_t (&a)[4]) {
     if constexpr (N) {
         constexpr PairRow p = pair_row(N);
+        constexpr uint32_t m1 = pair_mask1_rot3(p);
         constexpr int kPair[4] = {0, 2, 1, 3};   // the pair of A register r
 #pragma unroll
-        for (int r = 0; r < 4; ++r) a[r] = pair_bits(st[2 * kPair[r] + 1], p.mult, p.rot, p.mask0, p.mask1);
+        for (int r = 0; r < 4; ++r) a[r] = pair_bits_rot3(st[2 * kPair[r] + 1], p.mult, p.mask0, m1);
     } else {
         uint32_t s[8];
 #pragma unroll
@@ -598,7 +607,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
 }
 
 template<int K2, int N, int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, N > 0 ? (NWARP == 5 ? 6 : 4) : 1) exl3_rows_kernel(RowsArgs a) {
+__global__ void __launch_bounds__(32 * NWARP) exl3_rows_kernel(RowsArgs a) {
     __shared__ float part[NWARP][8][16];
     exl3_rows_stage<K2, N, NWARP>(a, blockIdx.x, blockIdx.y, part);
 }
@@ -615,7 +624,9 @@ struct PairV8Bucket {
     int32_t idx_off;   // start offset in grp_idx[] (= Exl3RateBucket::off)
     int32_t n;         // PAIR1 rate N in 24..64 (even)
     size_t up_off;     // gate->up byte stride (GU only; 0 for Down)
-    PairRow row;       // pre-resolved PAIR1 codebook constants
+    uint32_t mult;     // pre-resolved PAIR1 multiplier
+    uint32_t mask0;    // pre-resolved PAIR1 mask0
+    uint32_t mask1;    // pre-resolved PAIR1 mask1 (half-swapped for rot == 19 -> always rot == 3)
 };
 
 struct PairV8Args {
@@ -632,11 +643,7 @@ struct PairV8Args {
     PairV8Bucket buckets[kMaxPairV8Buckets];
 };
 
-__device__ __forceinline__ uint32_t bfe16(uint32_t v, uint32_t pos) {
-    uint32_t r;
-    asm("bfe.u32 %0, %1, %2, 16;" : "=r"(r) : "r"(v), "r"(pos));
-    return r;
-}
+__device__ __forceinline__ uint32_t bfe16(uint32_t v, uint32_t pos) { return (v >> pos) & 0xffffu; }
 
 template<int KIND>
 struct PairLaneWin {
@@ -671,28 +678,29 @@ struct PairLaneWin {
             d[1] = (uint32_t) (e7 - e5);
         }
     }
-    __device__ __forceinline__ void frag(const uint32_t (&w)[NW], const PairRow& p, uint32_t (&a)[4]) const {
+    __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t mult, uint32_t mask0, uint32_t mask1,
+                                         uint32_t (&a)[4]) const {
         if constexpr (KIND == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
-            a[0] = pair_bits(bfe16(v, d[0]), p.mult, p.rot, p.mask0, p.mask1);
-            a[1] = pair_bits(bfe16(v, d[2]), p.mult, p.rot, p.mask0, p.mask1);
-            a[2] = pair_bits(bfe16(v, d[1]), p.mult, p.rot, p.mask0, p.mask1);
-            a[3] = pair_bits(v & 0xffffu, p.mult, p.rot, p.mask0, p.mask1);
+            a[0] = pair_bits_rot3(bfe16(v, d[0]), mult, mask0, mask1);
+            a[1] = pair_bits_rot3(bfe16(v, d[2]), mult, mask0, mask1);
+            a[2] = pair_bits_rot3(bfe16(v, d[1]), mult, mask0, mask1);
+            a[3] = pair_bits_rot3(v & 0xffffu, mult, mask0, mask1);
         } else {
             const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
             const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
-            a[0] = pair_bits(bfe16(v0, d[0]), p.mult, p.rot, p.mask0, p.mask1);
-            a[1] = pair_bits(bfe16(v1, d[1]), p.mult, p.rot, p.mask0, p.mask1);
-            a[2] = pair_bits(v0 & 0xffffu, p.mult, p.rot, p.mask0, p.mask1);
-            a[3] = pair_bits(v1 & 0xffffu, p.mult, p.rot, p.mask0, p.mask1);
+            a[0] = pair_bits_rot3(bfe16(v0, d[0]), mult, mask0, mask1);
+            a[1] = pair_bits_rot3(bfe16(v1, d[1]), mult, mask0, mask1);
+            a[2] = pair_bits_rot3(v0 & 0xffffu, mult, mask0, mask1);
+            a[3] = pair_bits_rot3(v1 & 0xffffu, mult, mask0, mask1);
         }
     }
 };
 
 template<int KIND, bool NARROW>
-__device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ tiles, int n, const PairRow& p,
-                                                   int b0, int b1, const ActRef& x, size_t row0, int nc, int n_in,
-                                                   float (*part)[16], int lane) {
+__device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ tiles, int n, uint32_t mult,
+                                                   uint32_t mask0, uint32_t mask1, int b0, int b1, const ActRef& x,
+                                                   size_t row0, int nc, int n_in, float (*part)[16], int lane) {
     using LW = PairLaneWin<KIND>;
     const LW lw(lane, n);
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
@@ -706,7 +714,6 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll 1
     for (int b = b0; b < b1; ++b) {
         const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * (size_t) n;
-        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
         float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
         for (int half = 0; half < 2; ++half) {
@@ -725,11 +732,12 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 uint32_t a[4];
-                lw.frag(w[i], p, a);
+                lw.frag(w[i], mult, mask0, mask1, a);
                 mma16816(dh, a, h[i].x, h[i].y);
                 if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
             }
         }
+        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
@@ -746,17 +754,17 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 }
 
 template<int KIND, int NWARP>
-__device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict__ tiles, int n, const PairRow& p,
-                                                      const ActRef& x, size_t row0, int nc, int n_in,
-                                                      float* __restrict__ out, int n_out, int band,
-                                                      float (*part)[8][16]) {
+__device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict__ tiles, int n, uint32_t mult,
+                                                      uint32_t mask0, uint32_t mask1, const ActRef& x, size_t row0,
+                                                      int nc, int n_in, float* __restrict__ out, int n_out, int band,
+                                                      float (*part)[8][16], bool more) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
     if (nc <= 4)
-        band_rows_pair_dyn<KIND, true>(tiles, n, p, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in,
-                                       part[warp], lane);
+        band_rows_pair_dyn<KIND, true>(tiles, n, mult, mask0, mask1, warp * nb / NWARP, (warp + 1) * nb / NWARP, x,
+                                       row0, nc, n_in, part[warp], lane);
     else
-        band_rows_pair_dyn<KIND, false>(tiles, n, p, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in,
-                                        part[warp], lane);
+        band_rows_pair_dyn<KIND, false>(tiles, n, mult, mask0, mask1, warp * nb / NWARP, (warp + 1) * nb / NWARP, x,
+                                        row0, nc, n_in, part[warp], lane);
     __syncthreads();
     if (threadIdx.x < 16 * nc) {
         const int c = threadIdx.x >> 4, o = threadIdx.x & 15;
@@ -765,11 +773,11 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
         for (int w = 1; w < NWARP; ++w) v += part[w][c][o];
         out[(size_t) c * n_out + 16 * band + o] = v;
     }
-    __syncthreads();
+    if (more) __syncthreads();
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 5 ? 6 : 4) exl3_pair_rows_v8_kernel(PairV8Args a) {
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_kernel(PairV8Args a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
@@ -798,14 +806,17 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 5 ? 6 : 4) exl3_pair_rows
         const size_t bwords = (size_t) (band >> 1) * (size_t) kt_n * (size_t) n + (size_t) (band & 1) * (size_t) (n >> 1);
         const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff + (size_t) m * bk.up_off) + bwords;
         const int e1 = a.grp_start[g + 1];
+        const bool more_groups = gi + (int) gridDim.y < a.total_groups;
         if (n <= 42) {
             for (int e = a.grp_start[g]; e < e1; e += 8)
-                band_entries_pair_dyn<1, NWARP>(tiles, n, bk.row, xm, (size_t) e, min(8, e1 - e), a.n_in,
-                                                om + (size_t) e * a.n_out, a.n_out, band, part);
+                band_entries_pair_dyn<1, NWARP>(tiles, n, bk.mult, bk.mask0, bk.mask1, xm, (size_t) e, min(8, e1 - e),
+                                                a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part,
+                                                e + 8 < e1 || more_groups);
         } else {
             for (int e = a.grp_start[g]; e < e1; e += 8)
-                band_entries_pair_dyn<2, NWARP>(tiles, n, bk.row, xm, (size_t) e, min(8, e1 - e), a.n_in,
-                                                om + (size_t) e * a.n_out, a.n_out, band, part);
+                band_entries_pair_dyn<2, NWARP>(tiles, n, bk.mult, bk.mask0, bk.mask1, xm, (size_t) e, min(8, e1 - e),
+                                                a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part,
+                                                e + 8 < e1 || more_groups);
         }
     }
 }
@@ -1001,7 +1012,8 @@ void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 
 void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
-    if (nb % 5 == 0) launch_pair_rows_w<5>(n, grid, s, a);
+    if (nb % 4 == 0) launch_pair_rows_w<4>(n, grid, s, a);
+    else if (nb % 5 == 0) launch_pair_rows_w<5>(n, grid, s, a);
     else launch_pair_rows_w<8>(n, grid, s, a);
 }
 
@@ -1033,13 +1045,15 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         const Exl3RateBucket& b = buckets[bi];
         if (b.count <= 0) continue;
         const int n = cpu::stq_pair_n(b.type);
-        a.buckets[out_bi++] = {pos, pos + b.count, b.off, n, b.up_off, kPairRows[(n - 24) / 2]};
+        const PairRow pr = kPairRows[(n - 24) / 2];
+        a.buckets[out_bi++] = {pos, pos + b.count, b.off, n, b.up_off, pr.mult, pr.mask0, pair_mask1_rot3(pr)};
         pos += b.count;
     }
     a.n_buckets = out_bi;
     const dim3 grid((unsigned) (n_mat * (n_out / 16)), (unsigned) (total > 65535 ? 65535 : total));
     const int nb = n_in / kHad;
-    if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_kernel<5>, grid, dim3(32 * 5), 0, s, a);
+    if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_kernel<4>, grid, dim3(32 * 4), 0, s, a);
+    else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_kernel<5>, grid, dim3(32 * 5), 0, s, a);
     else launch_pdl(exl3_pair_rows_v8_kernel<8>, grid, dim3(32 * 8), 0, s, a);
     return true;
 }

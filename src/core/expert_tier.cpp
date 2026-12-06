@@ -2286,8 +2286,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
             return false;
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
+        const bool all = free_b >= free_floor_ + (uint64_t) lent;
         const uint64_t keep = std::max(free_floor_, reclaim_room);
-        const bool all = free_b >= keep + (uint64_t) lent;
         const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
