@@ -1,7 +1,9 @@
 # STQ-Trellis (`PAIR1`) & `experts.layout` v8 Implementation Report
 
-- **Branch:** `feat/stq-trellis` (base `07709eeed`)
-- **Target pack:** `DeepSeek-V4.1-Flash-1017-STQ-Hot173-Loop.basalt` (`~269.7 GiB` on disk, `127.00 GiB` STQ routed experts, `avg 1.997 bpw`, `0 %` spill on `192 GiB RAM` + `2× RTX 5070 Ti 16 GiB`)
+- **Branch:** `feat/stq-loop-integration` (strictly local — **NEVER push to GitHub**; current code commit `8b799811d`, production image `basalt-test:main-split-r18-stq`)
+- **Primary target pack:** `DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt` (`278.73 GiB` on disk, `136.01 GiB` STQ routed experts, `avg 2.1393 bpw`, `145.6 GiB` active, `0 %` spill on `192 GiB RAM` + `2× RTX 5070 Ti 16 GiB` and on HP Z4 `2× RTX PRO 4500 32 GiB` + `128 GiB RAM`)
+- **Predecessor pack:** `DeepSeek-V4.1-Flash-1017-STQ-Hot173-Loop.basalt` (`~269.7 GiB` on disk, `127.00 GiB` routed experts, `avg 1.997 bpw`)
+- **Full German Reference, Rejected-Experiment Catalog & Reproducible Benchmark Cookbook:** `/home/florian/ai-stack/basalt-test/STQ-HOT173-LOOP.md`
 
 ---
 
@@ -65,4 +67,35 @@
     - **`tg struct`**: **`51.5 t/s`** (`99.6 %` accept, `5.06` draft len, **`+70.5 %`**)
     - **`tg prose`**: **`34.2 t/s`** (`64.8 %` accept, `1.06` draft len, **`+81.0 %`**)
     - Balanced PCIe/CPU roofline: CUDA0 `bus 69%/67%`, CUDA1 `bus 75%/73%`
-- Loop adapter A/B (`r5a-000250` vs `r4bp-000200`): requires merging `feat/stq-trellis` with `feat/basalt-all-in-one` (upstream `main` base does not include local `--loop-adapter`).
+
+---
+
+## 3. Stage 3 & 4 — FullLoopCoda, Loop Integration, & Optimization Waves (`r16-stq` → `r18-stq`)
+
+### Implemented & Verified Commits (`feat/stq-loop-integration`, strictly local)
+- `567a76ef2`: 2-class v8 VRAM cache (`41/40` slots), byte-aware PCIe/CPU routing, bit-exact AVX2 `half_signed_i16`, 32-row GU slices & 16-task/thread work stealing (`Hot173` `tg struct 89.1 t/s`, `pp16384 1629 t/s`).
+- `e762fe26d`: `--split-peer-fetch N` (`run_fetched_direct_v8_exl3`), byte-time-balanced dual-link PCIe (`Hot173` `tg struct 98.5 t/s`).
+- `0828ad3c5`: Pure-integer AVX-512 + ZMM VNNI `stq_pair_avx512.cpp` (`0` AVX-512 leaks, HP Z4 Xeon W ready).
+- `fe53d51f8`: CUDA redesign — warp-shuffle `fwht128` (`14 → 4` barriers), PAIR1 L2 prefetch fix, fused multi-rate `exl3_pair_rows_v8_kernel` (`REG: 63, STACK: 0`, `FullLoopCoda` `100.1 t/s`, `KLD-100 = 0.15114`, `PPL 2.7282`, `top-1 88.74%`).
+- `7820aba05`: `ModelDesc::state_identity` (disk conversation-cache isolation by canonical loop adapter fingerprint + passes + LoopCD).
+- `01b0799e9`: 21-op pure-int AVX2/VNNI PAIR1 decode (`-20.4%` at `nt=1`, bit-exact).
+- `847cd4629`: Restored Paket-1 VRAM fixes and disabled `fetch_scratch` (`+18 ms/w` Looped `T=2`, fixes cache-freeze and saves `508 MiB` VRAM).
+- `830bc2d1a`: Multi-class (3-class) v8 VRAM slots (`48/45` slots/layer), rational VMM interleave, BFS `keep_hottest` (`-5.6 ms/w` Looped `T=2`).
+- `ab6dd4a1b`: `stq_prep_avx2`, parallel cross-expert prep, 16-row aligned granularity slicing.
+- `3cb7621b8`: AVX-512 port of `r17` speedups (`6-op half_signed_from_raw`, `ROT=3` fold, `NT <= 2` split-half path; `0` ISA leaks).
+- `50e3f5a0a` *(Welle 1)*: `n_active >= 1` routes 100% of PAIR1 decode through 63-reg `exl3_pair_rows_v8_kernel`, `float4` vectorized `exl3_copy_f4_kernel`, continuous `reclaim()`, `kStepTailTokens = 128` (short prompts `< 128` tok run without tier lend: TTFT `4.18 → 1.42 s`, `0` lends).
+- `8b799811d` *(Welle 3C, `r18-stq`)*: `NWARP = 4` (32 warps/SM, `REG: 64 / STACK: 0`), `rot = 19 → 3` half-swap, `(v >> pos) & 0xffffu` replacing PTX `bfe.u32` (removes 40 `SGXT` & 88 `PRMT` on `sm_120`), late `s0/s1` load (`STACK: 0`), barrier guard, HP-Z4-safe `homes_.main == 0` guard in `reclaim_keep_free()`.
+
+### Rejected Approaches (Anti-Regression Summary)
+1. CPU 256 KiB `vpgatherdd` LUT (`+23%` slower); CPU F16C+FMA (slower + broke batch invariance); `split_s01` at `NT <= 4` (`+9%` slower at `nt=4`).
+2. `fetch_scratch = 20` + `kAdmitMargin = 2` on critical path (froze LRU cache: `+18 ms/w` Looped `T=2`); `kAdmitMargin = 0` globally (exploded background `promote()` `78k → 121k`, `-10 t/s` Stock).
+3. Heat-directed split fetch (`s3a`: `+3.8..7.95 ms/w` slower, overloaded Main GPU); sublinear `layer_weights` (`s3b`: `-1.3 pp` GPU 1 hit rate); `--split-peer-fetch 12` (lost 1 slot/layer on GPU 1, no win).
+4. Unscaled `pair_bits` (`Welle 3A`: ~25% FP16 subnormals triggered SM 12.0 `HMMA` slowpath + `STACK: 40`); 2-band-per-block (`Welle 3D`: `+13..19%` slower); `fwht128_pair` (`Welle 3E`: noise); `exl3_rows_kernel` launch bounds (`STACK: 8`, `-30 t/s` prefill).
+5. 1-pass FP16 `x.hi`-only (`Welle 3B`): `-30%` GPU microbench, **REJECTED by KLD-20 gate** (`0.13837 → 0.14078`, `p99 1.874 → 2.072`) for only `-0.7 ms/w` end-to-end (proving GPU compute is now hidden behind PCIe + DDR5 overlap on the 2× 5070 Ti rig).
+
+### Final `r18-stq` (`8b799811d`) Verified Reference (`2× RTX 5070 Ti`, `--gpu 1,0 --gpu-mode split --kv fp8 --spec 8 --draft-experts 32 --pool-workers 20 --split-peer-fetch 8`)
+- **Tests:** `check_isa_isolation.py build` (`0` leaks), `prefill_plan_test` (`ok`), `expert_tier_test` (`ok`), `stq_pair1_parity` (`0` failures), `exl3_gpu_parity` (`PAIR1 v8 BIT-EXACT ok`, `worst grouped rel 6.987e-07 -> PASS`).
+- **Quality (`KLD-100`, bit-exact `0.0000` Δ):** `PPL 2.7282 ± 0.0341`, `KLD 0.15114`, `top-1 88.74%` (`KLD-20: 0.13837 / 90.94%`).
+- **Stock `T=1` `basalt-bench` (`-p 16384 -t conv,struct,prose --seed 1`):** `tg struct 106.7–109.2 t/s` (`52.79 / 54.03 ms`, `w=6: 51.5–52.1 ms`), `tg conv 52.8–54.3 t/s` (`36.43 / 38.37 ms`), `tg prose 52.5 t/s` (`29.83 / 31.00 ms`), `pp16384 1588 t/s`, `48 / 45` VRAM slots/layer, `0%` spill.
+- **Looped `T=2` (`r5a-000250`, `ω=0.25`, `262K`):** CLI `--greedy` `79.82 ms/w` (`1.42 s` short-prompt TTFT, `0` lends, `hit 70.9% / 63.1%`); Live `:8005` `45.1–52 t/s` (`57.6 ms/w`, `hit 81.0–83.6%`).
+- **GPU microbench (`benchmarks/bench_exl3_gpu.cpp`):** `mixed(34..48)` `nc=1/2/4/6/8`: `242.5 / 249.2 / 264.9 / 340.3 / 372.9 µs`; `unif(36)` `nc=2/6`: `211.8 / 289.7 µs` (`-4.7%` to `-12.6%` vs Welle 1).

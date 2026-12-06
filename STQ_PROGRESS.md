@@ -33,6 +33,26 @@ Newest entries last. Plan: `STQ_PLAN.md`.
   so a band's input tiles are `2 * n / 2` words apart (`tile_stride`).
 - The independent PAIR1 transcription wrapped bits at `128 n` instead of `16 n` (a PAIR1 tile is `2 n` bytes).
 
-## Open
+## 2026-12-06 — Stufe 2, FullLoopCoda & Hebel 1–5 (`r16-stq`, `fe53d51f8` / `7820aba05`)
 
-- Stufe 1 converter (`--stq`, `--engram-from`), then Stufe 2 (layout v8 per-expert types).
+- Layout v8 (`experts.layout` per-expert rates) + compact all-in-RAM packing (`-61.6 GiB`), streaming converter `tools/convert/stq_pack.py` (`--hybrid full-loop-coda`, canonical BF16 order `0..383`, SHA-256 verified).
+- Merged into strictly-local branch `feat/stq-loop-integration` with loop adapters + thinking stagnation guards + `ModelDesc::state_identity` (`7820aba05`).
+- Hebel 1–5 (`567a76ef2`, `e762fe26d`), AVX-512 pure-int ZMM VNNI (`0828ad3c5`), CUDA warp-shuffle `fwht128` + fused v8 PAIR1 dispatch (`fe53d51f8`): `FullLoopCoda` `100.1 t/s` `tg struct`, `KLD-100 = 0.15114` (`PPL 2.7282`, `top-1 88.74%`).
+
+## 2026-12-06 — Tiefenoptimierung `r17-stq` & `r18-stq` (`01b0799e9` .. `8b799811d`, strictly local)
+
+- `01b0799e9`: 21-op pure-int PAIR1 AVX2/VNNI decode (`-20.4%` at `nt=1`, bit-exact).
+- `847cd4629`: Restored Paket-1 VRAM fixes & disabled `fetch_scratch` (`+18 ms/w` Looped `T=2`, `-508 MiB` VRAM).
+- `830bc2d1a`: 3-class v8 VRAM slots (`48/45` slots/layer), rational VMM interleave, BFS `keep_hottest` (`-5.6 ms/w`).
+- `ab6dd4a1b`: `stq_prep_avx2`, parallel cross-expert prep, 16-row aligned gran slicing.
+- `3cb7621b8`: AVX-512 port (`6-op half_signed_from_raw`, `ROT=3` fold, `NT <= 2` split-half; `0` ISA leaks).
+- `50e3f5a0a` (Welle 1): `n_active >= 1` 63-reg PAIR1 dispatch, `float4` copy kernel, continuous `reclaim()`, `kStepTailTokens = 128` (`1.42 s` short-prompt TTFT, `0` lends).
+- `8b799811d` (Welle 3C): `NWARP = 4` (32 warps/SM, `REG: 64 / STACK: 0`), `rot = 19 → 3` fold, shift-mask `bfe16` (no `SGXT`/`PRMT`), late `s0/s1`, HP-Z4-safe `homes_.main == 0` reclaim guard.
+- Config sweet-spot on 24-core 270K Plus: `--pool-workers 20 --split-peer-fetch 8 --draft-experts 32`.
+- Deployed live on `:8005` as `basalt-test:main-split-r18-stq`: Stock `tg struct 106.7–109.2 t/s` (`52.8/54.0 ms`), Looped `T=2` CLI `79.82 ms/w`, Live `45.1–52 t/s` (`hit 81–83.6%`), `0.0000` KLD delta.
+
+## Open / Next
+
+- Verify `./build/stq_pair1_parity` and `FullLoopCoda` on HP Z4 (`2× RTX PRO 4500 32 GB` + `Xeon W AVX-512` + `128 GiB RAM`).
+- Keep strictly local (NO `git push` of STQ/PAIR1/Trellis branches or docs).
+- Full benchmark cookbook & rejected-experiments reference: `/home/florian/ai-stack/basalt-test/STQ-HOT173-LOOP.md`.
