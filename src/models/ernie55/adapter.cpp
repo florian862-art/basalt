@@ -62,7 +62,7 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0}; }
-    int max_slots() const override { return 1; }   // one slot: no slot flags
+    int max_slots() const override { return 8; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (model::parse_route_flag(a, args, o.route, code)) return true;
