@@ -97,6 +97,69 @@ int main() {
     // neither card can hold it: the head card keeps it and the run's own fit refuses
     CHECK(drafter_card(8, 8, 5, 5, 2, 2, 4, 4, false) == 1);
 
+    // weighted_expert_slot_bytes + choose_drafter_card across real platform/model profiles (Stock T=1 & Looped T=2):
+    // Realistic 40-layer DeepSeek-V4.1 split at cut=20, loop core [24, 36), dh=3461 MiB (3.38 GiB), d0=3983 MiB (3.89 GiB)
+    {
+        const auto run_profile = [&](uint64_t r0_mib, uint64_t r1_mib, uint64_t b0_mib, uint64_t b1_mib,
+                                     const std::vector<uint64_t>& avg_mib, int loop_passes, bool same = false) {
+            std::vector<uint64_t> avg_b(avg_mib.size());
+            for (size_t i = 0; i < avg_mib.size(); ++i) avg_b[i] = avg_mib[i] * M;
+            uint64_t eslot[2] = {0, 0};
+            weighted_expert_slot_bytes(avg_b, 20, 24, 36, loop_passes, eslot);
+            const uint64_t room[2] = {r0_mib * M, r1_mib * M};
+            const uint64_t base[2] = {b0_mib * M, b1_mib * M};
+            return choose_drafter_card(room, base, eslot, 3461ull * M, 3983ull * M, same);
+        };
+        // Per-layer mean expert blob sizes (MiB):
+        // 1) STQ-FullLoopCoda: L0..23 ~7.7 MiB (1.75bpw), L24..39 ~12.7 MiB (2.7bpw)
+        std::vector<uint64_t> full_loop_coda(40, 8);
+        for (int l = 24; l < 40; ++l) full_loop_coda[(size_t) l] = 13;
+        // 2) STQ-1.75bpw-Q8Trunk: L0..19 ~7.6 MiB, L20..39 ~8.6 MiB (uniform max_blob=10.63 MiB previously hid this!)
+        std::vector<uint64_t> stq_175(40, 8);
+        for (int l = 20; l < 40; ++l) stq_175[(size_t) l] = 9;
+        // 3) UD-IQ2_XXS: uniform ~10 MiB across all 40 layers
+        std::vector<uint64_t> ud_iq2(40, 10);
+
+        // Verify weighting math directly: T=1 / T=0 keeps 1x, T=2 doubles only L24..35 (12 layers on card 1)
+        {
+            uint64_t w1[2] = {0, 0}, w2[2] = {0, 0}, w0[2] = {0, 0};
+            weighted_expert_slot_bytes(ud_iq2, 20, 24, 36, 1, w1);
+            weighted_expert_slot_bytes(ud_iq2, 20, 24, 36, 0, w0);
+            weighted_expert_slot_bytes(ud_iq2, 20, 24, 36, 2, w2);
+            CHECK(w1[0] == 200 && w1[1] == 200);
+            CHECK(w0[0] == 200 && w0[1] == 200);
+            CHECK(w2[0] == 200 && w2[1] == 320);   // 8*10 + 12*2*10 = 320
+        }
+
+        // Home Rig (2x 16 GB, ~15000 MiB free each; base ~3900 MiB card 0, ~4450 MiB card 1; +550 MiB loop bytes for T=2)
+        // FullLoopCoda: stays on card 0 in both Stock T=1 and Looped T=2 (zero regression)
+        CHECK(run_profile(15000, 15000, 3900, 4450, full_loop_coda, 0) == 0);
+        CHECK(run_profile(15000, 15000, 3900, 5000, full_loop_coda, 2) == 0);
+        // STQ-1.75bpw: moves automatically to card 0 in both Stock T=1 and Looped T=2
+        CHECK(run_profile(15000, 15000, 3900, 4450, stq_175, 0) == 0);
+        CHECK(run_profile(15000, 15000, 3900, 5000, stq_175, 2) == 0);
+        // UD-IQ2_XXS: Stock T=1 keeps head card 1 when balanced, Looped T=2 moves to card 0 for 32-pass card 1
+        CHECK(run_profile(15000, 15000, 3900, 4450, ud_iq2, 0) == 1);
+        CHECK(run_profile(15000, 15000, 3900, 5000, ud_iq2, 2) == 0);
+
+        // HP Z4 Workstation (2x 32 GB, ~31000 MiB free each)
+        CHECK(run_profile(31000, 31000, 3900, 4450, full_loop_coda, 0) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 5000, full_loop_coda, 2) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 4450, stq_175, 0) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 5000, stq_175, 2) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 5000, ud_iq2, 2) == 0);
+
+        // Asymmetric Multi-GPU: 32+16 puts drafter on big card 0; 16+32 keeps drafter on big card 1
+        CHECK(run_profile(31000, 15000, 3900, 4450, full_loop_coda, 0) == 0);
+        CHECK(run_profile(31000, 15000, 3900, 5000, stq_175, 2) == 0);
+        CHECK(run_profile(15000, 31000, 3900, 4450, full_loop_coda, 0) == 1);
+        CHECK(run_profile(15000, 31000, 3900, 5000, stq_175, 2) == 1);
+        CHECK(run_profile(15000, 31000, 3900, 5000, ud_iq2, 2) == 1);
+
+        // Single-GPU / --diag-gpu-same safety guard preserved
+        CHECK(run_profile(15000, 15000, 3900, 5000, stq_175, 2, /*same=*/true) == 1);
+    }
+
     // the shared default and an explicit value are honoured from kMinContext up to the model's maximum
     Plan p = plan_context_f(basalt::program::kDefaultContext, kNative, 20 * GiB, ratios);
     CHECK(p.error.empty() && p.context == basalt::program::kDefaultContext && p.note.empty());

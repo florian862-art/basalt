@@ -1,10 +1,15 @@
 # DeepSeek-V4.1-Flash-1017-STQ-Loop (`Hot173` → `FullLoopCoda`, Basalt Hybrid) — Spezifikation, Optimierungen, Learnings & Regressions-Referenz
 
-> **Status (06.12.2026, strikt lokal — NICHTS auf GitHub gepusht):**
-> Produktiv live auf `:8005` läuft **`basalt-test:main-split-r18-stq`** (lokaler Branch `feat/stq-loop-integration @ 8b799811d`, alle 9 Modelle, `Release`, `sm_120`) mit **`DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt`** (`L00–23` `1,75 bpw` + **`L24–39` 100 % `2,7 bpw`**, `145,6 GiB` aktiv, `0 %` Spill) + Loop-Adapter **`r5a-000250` (`T=2, ω=0,25`)**:
-> - **Qualität (`KLD-100`, 100 % bit-exakt über `r16-stq` → `r17-stq` → `r18-stq`):** **`KLD = 0,15114`**, **`PPL = 2,7282 ± 0,0341`**, **`top-1 = 88,74 %`** — **besser als `UD-Q2_K_XL` (`193 GiB`)** bei **`−47,4 GiB` kleinerem Fußabdruck** (`0 %` Spill) und **`−37,2 %` KLD** ggü. `UD-IQ2_XXS` (`161,4 GiB`).
-> - **Durchsatz (`r18-stq`, `2× RTX 5070 Ti 16 GB`, Split, `w=20, spf=8`):** Stock `tg struct` **`106,7–109,2 t/s`** (`52,8 / 54,0 ms/w`), `tg conv` **`52,8–54,3 t/s`** (`36,4 / 38,4 ms/w`), `tg prose` **`52,5 t/s`** (`29,8 / 31,0 ms/w`), Looped `T=2` CLI **`79,82 ms/w`** (`1,42 s` Short-Prompt TTFT, `0` Lends), Live-Serve **`45,1–52 t/s`** (`hit 81–83,6 %`).
-> - **Sofort-Rollbacks auf Host vorhanden:** `basalt-test:main-split-r17-stq`, `basalt-test:main-split-r16-stq`, `basalt-test:main-split-r15`.
+> **Status (07.12.2026, strikt lokal — NICHTS auf öffentliche Remotes/HF gepusht):**
+> Produktiv live auf `:8005` läuft **`basalt-test:main-split-r19-stq`** (lokaler Branch `feat/stq-loop-integration`, alle 9 Modelle, `Release`, `sm_120`, inkl. automatischer hardware-agnostischer DSpark-Drafter-Platzierung) mit **`DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt`** (`L00–23` `1,75 bpw` + **`L24–39` 100 % `2,7 bpw`**, `145,6 GiB` aktiv, `0 %` Spill) + Loop-Adapter **`r5a-000250` (`T=2, ω=0,25`)** sowie dem Speed-Profil **`DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt`** (`121,0 GiB` aktiv):
+> - **Qualität (`KLD-100`, `25.500` Rows vs. BF16 `PPL 2,7314` auf `r19-stq`):**
+>   - **`STQ-FullLoopCoda`:** **`KLD = 0,15183`** (`median 0,02022`, `p99 1,7908`, **`PPL = 2,7332 ± 0,0343`**, **`top-1 = 88,56 %`**) — **−37,0 % KLD** ggü. `UD-IQ2_XXS` (`0,2408` / `161,4 GiB`) bei `−15,8 GiB` weniger RAM!
+>   - **`STQ-1.75bpw-Q8Trunk`:** **`KLD = 0,21532`** (`median 0,03044`, `p99 2,5906`, `PPL = 2,8691 ± 0,0364`, **`top-1 = 86,23 %`**) — schlägt `UD-IQ2_XXS` (`0,2408` / `85,50 %`) trotz **`−40,4 GiB`** weniger RAM!
+> - **30-Aufgaben-Nachtlauf (`LCB v6` 20 Baseline + 10 neue Ultra-Ultra-Hard AtCoder, `T=2`, `48K` Budget):** **`STQ-1.75bpw-Q8Trunk T=2` `21/30` (70,0 %, `5/10` Ultra-Ultra-Hard, `57,2 t/s`)** vs. **`STQ-FullLoopCoda T=2` `20/30` (66,7 %, `4/10` Ultra-Ultra-Hard, `49,8 t/s`)** — beide 100 % Easy/Medium/LeetCode, `0` `weird_chars`, `agentic 2/2`!
+> - **Durchsatz (`r19-stq`, `2× RTX 5070 Ti 16 GB`, Split, `w=20, spf=8`):**
+>   - `STQ-FullLoopCoda`: Stock `tg struct` **`111,2 t/s`** (`w=6` `50,16 ms`), `tg conv` **`56,7 t/s`**, Looped `T=2` CLI **`18,69 s` (`42,8 t/s`)**, `1,41 s` TTFT (`0` Lends) — **0 % Regression**.
+>   - `STQ-1.75bpw-Q8Trunk`: Stock `tg struct` **`134,9 t/s`** (`w=6` `40,66 ms`, `pp16384 1.979 t/s`), Looped `T=2` CLI **`67,97 ms/w` (`48,6 t/s`, `1,13 s` TTFT)** durch automatische Card-0-Drafter-Platzierung (GPU-1-Slots **`45 → 60`**, Loop-Core **`56 → 75`**, VRAM-Hit **`68,2 → 75,0 %`**)!
+> - **Sofort-Rollbacks auf Host vorhanden:** `basalt-test:main-split-r18-stq`, `r17-stq`, `r16-stq`, `r15`.
 
 ---
 
@@ -14,8 +19,8 @@ Ein für **192 GiB System-RAM + 2× 16 GiB Blackwell VRAM (`sm_120`)** sowie **H
 
 ### 1.1 Aktive Runtime-Konfiguration (Home-Rig)
 
-- **Docker-Image (`:8005`):** `basalt-test:main-split-r18-stq` (Standard in [basalt-haus.sh](file:///home/florian/ai-stack/basalt-test/tools/basalt-haus.sh#L109))
-- **Lokaler Code-Stand:** [basalt-stq-loop](file:///home/florian/ai-stack/basalt-test/src/basalt-stq-loop), Branch `feat/stq-loop-integration`, `HEAD = 8b799811d` *(strikt lokal, kein Remote-Push!)*
+- **Docker-Image (`:8005`):** `basalt-test:main-split-r19-stq` (Standard in [basalt-haus.sh](file:///home/florian/ai-stack/basalt-test/tools/basalt-haus.sh#L114))
+- **Lokaler Code-Stand:** [basalt-stq-loop](file:///home/florian/ai-stack/basalt-test/src/basalt-stq-loop), Branch `feat/stq-loop-integration` *(strikt lokal, kein Public-Push!)*
 - **Konfiguration:** [basalt_config.json](file:///home/florian/ai-stack/basalt-test/basalt_config.json#L54-L108) *(Backup vor `r17`: `basalt_config.json.vor-r17-stq.bak`)*
   - **Stock (`DeepSeek-V4.1-Flash-1017`):** `--gpu 1,0 --gpu-mode split --max-context 262144 --kv fp8 --vision dynamic --max-running 3 --spec 8 --draft-experts 32 --split-peer-fetch 8 --pool-workers 20 --vram-reserve-mib 256 --ram-reserve-mib 6144`
   - **Looped (`DeepSeek-V4.1-Flash-1017-Looped`):** identische Engine-Flags (`--max-running 2`) + `--loop-adapter /models/adapters/Looped-DeepSeek-V4.1-Flash/r5a-000250 --loop-passes 2 --loop-cd-omega 0.25 --thinking-max-codeblocks 8 --thinking-repeat-chars 64 --answer-room auto --conversation-cache-dir /data/.cache/basalt/deepseek41-looped/conversations`
@@ -440,15 +445,17 @@ Alle drei weiteren Modelle erfüllen die Hadamard-128-Bedingung (`n_in % 128 == 
 
 ---
 
-## 10. Offene TODOs / Nächste Schritte *(notiert 07.12.2026)*
+## 10. Status der TODOs & Nächste Schritte *(aktualisiert 07.12.2026)*
 
-1. **Automatisches Drafter-Placement korrigieren (`model.cpp:623–625` + Unit-Test in `context_policy_test.cpp`):**
-   - `expert_slot_bytes[card]` für `ctxp::choose_drafter_card()` mit **echter mittlerer v8-Expertengröße (`avg_blob(l)`) × `loop_passes`** (`2×` auf `L24–35` bei `T=2`, geparst aus `loop_host` vor `set_split()`) füttern statt ungewichteter `max_blob`.
-   - **Ziel:** Schiebt den DSpark-Drafter bei `STQ-1.75bpw` (Stock & Looped) automatisch auf GPU 0 (`+18–20` VRAM-Slots/Layer auf Loop-GPU 1, `L24–35: 56 → ~80` Slots), bleibt für `FullLoopCoda` bit-identisch (`0` Regression) und funktioniert hardware-agnostisch auf Home-Rig (`2× 16 GB`), HP Z4 (`2× 32 GB`) und asymmetrischen GPUs (`32+16` / `16+32`).
-   - Danach A/B-Messung auf `STQ-1.75bpw` (`T=2` + `T=1`) + 0-Regressions-Check auf `FullLoopCoda`.
-2. **Qualitäts- & Tail-Evaluierung für `STQ-1.75bpw-Q8Trunk + r5a-000250` (`T=2`) nachholen:**
-   - `tail_calib`, `stress_raw_t10` und `LCB v6` (`3714` + `abc390_g`) wie in Abschnitt 3.4 fahren, um echten Tail & Wall-Time vs. `FullLoopCoda` (`TAIL 0,35 %`, `289,4 s`) zu messen.
-3. **System-SSD `/` (`BIWIN M350 2TB`) pflegen:**
+1. **✅ ERLEDIGT (`r19-stq`) — Automatisches Drafter-Placement (`context_policy.hpp` `weighted_expert_slot_bytes` + `model.hpp`/`model.cpp` + 16 neue Plattform-Unit-Tests in `context_policy_test.cpp`):**
+   - `STQ-FullLoopCoda` (`T=1` & `T=2`): 0 % Regression, Drafter bleibt auf Card 0 (`48/45` Slots Stock, **`111,2 t/s`**, `18,69 s` Looped `T=2`).
+   - `STQ-1.75bpw-Q8Trunk` Looped `T=2`: Drafter wandert automatisch auf Card 0 → GPU-1-Slots **`45 → 60`** (Loop-Core **`56 → 75`, +34 %**), GPU-1-Hit **`68,2 → 75,0 %`**, Verify **`69,27 → 67,97 ms/w`** (`48,6 t/s`, `1,13 s` TTFT). Im Stock `T=1` bleibt er optimal auf Card 1 (`69/48` Slots, **`134,9 t/s`**).
+   - Alle 6 Gates grün (`check_isa_isolation.py`, `context_policy_test`, `prefill_plan_test`, `expert_tier_test`, `stq_pair1_parity`, `exl3_gpu_parity`).
+2. **✅ ERLEDIGT (`07.12.2026`) — 30-Aufgaben-Nachtlauf (`LCB v6` + 10 neue Ultra-Ultra-Hard) & `KLD-100` für beide Modelle:**
+   - `STQ-1.75bpw-Q8Trunk T=2`: **`21/30` (70,0 %)**, `5/10` Ultra-Ultra-Hard, `57,2 t/s`, `TAIL 2,65 %`, `weird=0`, `agentic 2/2`, **`KLD-100 = 0,21532`** (`top-1 86,23 %`, `PPL 2,8691`).
+   - `STQ-FullLoopCoda T=2`: **`20/30` (66,7 %)**, `4/10` Ultra-Ultra-Hard, `49,8 t/s`, `TAIL 2,18 %`, `weird=0`, `agentic 2/2`, **`KLD-100 = 0,15183`** (`top-1 88,56 %`, `PPL 2,7332`).
+   - Lokale PR-/Model-Card-Entwürfe (strikt lokal, nicht veröffentlicht): [PR-CARDS-STQ-DRAFT-LOCAL.md](file:///home/florian/ai-stack/basalt-test/PR-CARDS-STQ-DRAFT-LOCAL.md).
+3. **Offen — System-SSD `/` (`BIWIN M350 2TB`) pflegen:**
    - Einmal `sudo fstrim -v /` nach dem Löschen von `defect-categoryv2.zip` (`91 GiB` frei) und bei Bedarf weiter entlasten (z. B. `UD-IQ2_XXS.basalt` `266 GiB` / altes Strata-Qwen `117 GiB`, Ziel `> 15–20 %` frei).
-4. **HP Z4 Verifikation (`2× RTX PRO 4500 32 GB` + `Xeon W AVX-512` + `128 GiB RAM`):**
+4. **Offen — HP Z4 Verifikation (`2× RTX PRO 4500 32 GB` + `Xeon W AVX-512` + `128 GiB RAM`):**
    - `./build/stq_pair1_parity` auf echter AVX-512-Hardware prüfen (`3cb7621b8`) und `FullLoopCoda` / `STQ-1.75bpw` spillfrei gegentesten.

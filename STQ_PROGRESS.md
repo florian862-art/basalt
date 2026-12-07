@@ -51,6 +51,19 @@ Newest entries last. Plan: `STQ_PLAN.md`.
 - Config sweet-spot on 24-core 270K Plus: `--pool-workers 20 --split-peer-fetch 8 --draft-experts 32`.
 - Deployed live on `:8005` as `basalt-test:main-split-r18-stq`: Stock `tg struct 106.7–109.2 t/s` (`52.8/54.0 ms`), Looped `T=2` CLI `79.82 ms/w`, Live `45.1–52 t/s` (`hit 81–83.6%`), `0.0000` KLD delta.
 
+## 2026-12-07 — Automatic Hardware-Agnostic DSpark Drafter Placement (`r19-stq`) & Full `KLD-100` + 30-Problem LCB v6 Verification
+
+- Added `ctxp::weighted_expert_slot_bytes()` (`context_policy.hpp`), populated `loop_plan_core_start_/end_/passes_` before `split_open()` (`model.hpp`/`model.cpp`), and added 16 multi-platform unit tests in `context_policy_test.cpp` (`2× 16 GB`, `2× 32 GB`, asymmetric `32+16`/`16+32`, single-GPU, Stock `T=1` & Looped `T=2`).
+- All checks green: `check_isa_isolation.py` (`0` leaks), `context_policy_test`, `prefill_plan_test`, `expert_tier_test`, `stq_pair1_parity` (`0` failures), `exl3_gpu_parity` (`BIT-EXACT ok`, `PASS`).
+- A/B verified on `2× RTX 5070 Ti`:
+  - `STQ-FullLoopCoda`: **0% regression** (Drafter card 0, `48/45` slots Stock, `111.2 t/s` `tg struct`, `18.69 s` Looped `T=2`).
+  - `STQ-1.75bpw-Q8Trunk`: Looped `T=2` automatically moves Drafter to card 0 (`45 → 60` GPU-1 slots, Loop-Core `56 → 75`, GPU-1 hit `68.2% → 75.0%`, `69.27 → 67.97 ms/w = 48.6 t/s`, `1.13 s` TTFT); Stock `T=1` optimally keeps card 1 (`69/48` slots, `134.9 t/s`).
+- `KLD-100` (`25,500` rows vs BF16 `PPL 2.7314` on `r19-stq`):
+  - `STQ-FullLoopCoda`: `PPL 2.7332 ± 0.0343`, `KLD 0.15183` (`p99 1.7908`), `same top-1 88.56%`.
+  - `STQ-1.75bpw-Q8Trunk`: `PPL 2.8691 ± 0.0364`, `KLD 0.21532` (`p99 2.5906`), `same top-1 86.23%` (beats `UD-IQ2_XXS` `0.2408 / 85.5%` at `-40.4 GiB`).
+- 30-problem overnight LCB v6 (`20` baseline + `10` new Ultra-Ultra-Hard AtCoder, `T=2`, `48K` budget): `STQ-1.75bpw-Q8Trunk T=2` **`21/30` (70.0%, `5/10` UH, `57.2 t/s`)** vs `STQ-FullLoopCoda T=2` **`20/30` (66.7%, `4/10` UH, `49.8 t/s`)**, both `weird=0` and `agentic 2/2`.
+- Deployed live on `:8005` as `basalt-test:main-split-r19-stq` (`r18-stq` kept as rollback). Strictly local commit only (no remote push).
+
 ## Open / Next
 
 - Verify `./build/stq_pair1_parity` and `FullLoopCoda` on HP Z4 (`2× RTX PRO 4500 32 GB` + `Xeon W AVX-512` + `128 GiB RAM`).

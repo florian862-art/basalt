@@ -80,6 +80,21 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
     return min_slots(0) > min_slots(1) ? 0 : 1;
 }
 
+/// Effective routed-expert bytes per slot across each card's layers for `choose_drafter_card`: sums each layer's mean
+/// expert blob size, weighted by `loop_passes` inside `[loop_core_start, loop_core_end)` when `loop_passes >= 2` to
+/// mirror the VRAM expert tier's `layer_weights`.
+inline void weighted_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut,
+                                       int loop_core_start, int loop_core_end, int loop_passes,
+                                       uint64_t out[2]) {
+    out[0] = 0;
+    out[1] = 0;
+    const uint64_t core_mult = loop_passes >= 2 ? (uint64_t) loop_passes : 1ull;
+    for (int l = 0; l < (int) layer_avg_blob.size(); ++l) {
+        const uint64_t mult = (core_mult > 1 && l >= loop_core_start && l < loop_core_end) ? core_mult : 1ull;
+        out[l >= cut] += layer_avg_blob[(size_t) l] * mult;
+    }
+}
+
 /// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.
 inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {
     uint64_t b = 0;
