@@ -182,6 +182,8 @@ void usage() {
                  "  --split-peer-fetch N opt-in split-mode decode helper: open N (1..16, default 0: off) non-evicting\n"
                  "                       scratch slots on the idle partner GPU to borrow its PCIe link for solo decode\n"
                  "                       misses (auto-disabled during 2-stage split pipeline)\n"
+                 "  --homes-max-chunk N  cap the prompt chunk reserved beside VRAM expert homes (default 0: model default;\n"
+                 "                       e.g. 2048 or 4096 frees VRAM for more homes)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\n"
                  "                       equal chunks of at most 16384 tokens (32768 for packs whose expert blobs\n"
                  "                       exceed 1.5 MiB, such as NVFP4), within\n"

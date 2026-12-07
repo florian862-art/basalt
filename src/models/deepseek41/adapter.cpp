@@ -98,6 +98,7 @@ public:
         else if (a == "--loop-passes") o.loop_passes = std::atoi(args.next("--loop-passes"));
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(args.next("--loop-cd-omega"), nullptr);
         else if (a == "--split-peer-fetch") o.split_peer_fetch = std::atoi(args.next("--split-peer-fetch"));
+        else if (a == "--homes-max-chunk") o.homes_max_chunk = std::atoi(args.next("--homes-max-chunk"));
         else return false;
         return true;
     }
@@ -126,6 +127,10 @@ public:
         if (o.split_peer_fetch < 0 || o.split_peer_fetch > 16) {
             basalt::log::error("basalt deepseek41", "--split-peer-fetch %d: 0 (off, default) or 1..16 scratch slots",
                                o.split_peer_fetch);
+            return 2;
+        }
+        if (o.homes_max_chunk != 0 && (o.homes_max_chunk < 256 || o.homes_max_chunk > 16384)) {
+            basalt::log::error("basalt deepseek41", "--homes-max-chunk %d: 0 (default) or 256..16384", o.homes_max_chunk);
             return 2;
         }
         if (!o.loop_adapter.empty()) {

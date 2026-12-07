@@ -154,6 +154,7 @@ struct CommonOptions {
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).
     bool vision = false;
+    int homes_max_chunk = 0;               ///< --homes-max-chunk N (cap prefill chunk reserved beside VRAM homes; 0 = default)
     /// Opt-in recurrent core loop adapter (adapter directory or weights file).
     std::string loop_adapter;              ///< --loop-adapter FILE|DIR
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)

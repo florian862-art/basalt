@@ -134,8 +134,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // The prompt and image buffers first, so the free memory the tier reads already lacks them. The ring of file reads
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
-    auto available = [&] { return platform::host_available_memory(hm) ? hm.pinnable : 0; };
-    const uint64_t ram_reserve = platform::ram_reserve();
+    auto available = [&] {
+        const uint64_t a = platform::host_available_memory(hm) ? hm.pinnable : 0;
+        const uint64_t held = s_.host_cache_keep + reads.planned_ram_bytes();
+        return a > held ? a - held : 0;
+    };
+    const uint64_t ram_reserve = core::plan_reserve(platform::ram_reserve());
     uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
@@ -161,7 +165,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     };
     const uint64_t cold_ram_total = (any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
     auto places_in = [&](uint64_t bytes) {
-        const uint64_t room = core::ram_tier_room(bytes, tier_reserve, true);
+        uint64_t room = core::ram_tier_room(bytes, tier_reserve, true);
+        if (s_.split_total_expert_bytes > compact_ram_total && reads.planned_ram_bytes() == 0) {
+            const long double share = (long double) compact_ram_total / (long double) s_.split_total_expert_bytes;
+            room = std::min<uint64_t>(room, (uint64_t) ((long double) room * share));
+        }
         if (any_per_expert && room >= compact_ram_total) return (uint64_t) n_expert_;
         if (any_per_expert && dev_homes > 0 && room >= cold_ram_total)
             return (uint64_t) (n_expert_ - dev_homes);
@@ -731,7 +739,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
         ram_total += core::ram_padded(span);
     }
-    const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    const uint64_t cma_probe =
+        std::max<uint64_t>(ram_total + plan.planned_ram_bytes(),
+                           cover_ > 0 && s_.split_total_expert_bytes > 0
+                               ? (uint64_t) ((long double) s_.split_total_expert_bytes * (long double) cover_ /
+                                             (long double) n_expert_)
+                               : 0);
+    const bool huge = !core::pin_reaches_cma(cma_probe);   // (see pin_reaches_cma)
+    uint64_t unfaulted_ram = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
@@ -741,7 +756,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        if (!ram_allocations_[(size_t) l].allocation_pinned())
+            unfaulted_ram += core::ram_padded(span);
     }
+    if (unfaulted_ram > 0) plan.reserve_ram(unfaulted_ram + core::pin_tracking_bytes(unfaulted_ram));
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);

@@ -280,6 +280,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (cards() > 1) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
+        uint64_t total_exp = 0;
+        for (const ExpertLayer& e : pack_.experts) total_exp += e.total_bytes(g.n_expert);
+        s.split_total_expert_bytes = total_exp;
     }
     if (loop_active() && card == head_card() && loop_adapter_->passes() >= 2) {
         const int cs = loop_adapter_->core_start(), ce = loop_adapter_->core_end();
