@@ -12,8 +12,6 @@ routing profiles (`deepseek41-40x384.prof`) remain 100% compatible without re-in
 
 Hybrid modes (with `--stq-hi <2.7bpw_dir>`):
   none           all layers from `--stq`
-  hot173-loop    L00..23 from `--stq`; L24..35 g0+g1 from `--stq-hi`, cold from `--stq`;
-                 L36..39 (loop coda) all from `--stq-hi`
   full-loop-coda L00..23 from `--stq`; L24..39 all from `--stq-hi`
 """
 from __future__ import annotations
@@ -336,7 +334,6 @@ def plan_pack(
     rate_hist: collections.Counter[tuple[int, int]] = collections.Counter()
     hi_count = 0
     lo_count = 0
-    cold_in_lo_g01 = 0
 
     for l in range(n_layers):
         base_w = read_base_tensor_f32(base_path, mf, meta, f"blk.{l}.ffn_gate_inp.weight")
@@ -345,10 +342,7 @@ def plan_pack(
         base_b = read_base_tensor_f32(base_path, mf, meta, b_name) if b_name in meta["tensors"] else None
         base_bvl = read_base_tensor_f32(base_path, mf, meta, bvl_name) if bvl_name in meta["tensors"] else None
 
-        use_hi_all = hybrid in ("hot173-loop", "full-loop-coda") and (
-            (hybrid == "hot173-loop" and l >= 36) or (hybrid == "full-loop-coda" and l >= 24)
-        )
-        use_hi_hot = hybrid == "hot173-loop" and 24 <= l <= 35
+        use_hi_all = hybrid == "full-loop-coda" and l >= 24
 
         groups_lo = None
         perm_lo = None
@@ -362,7 +356,7 @@ def plan_pack(
 
         groups_hi = None
         perm_hi = None
-        if use_hi_all or use_hi_hot:
+        if use_hi_all:
             assert stq_hi_dir is not None
             groups_hi = parse_stq_layer(stq_hi_dir / f"model-layer-{l:02d}.safetensors", l, n_expert, n_embd, n_ff)
             perm_hi, c_hi, b_hi = match_router(
@@ -382,16 +376,6 @@ def plan_pack(
                 assert groups_hi is not None and perm_hi is not None
                 g, loc = find_group(groups_hi, int(perm_hi[e]))
                 tag = "hi"
-            elif use_hi_hot:
-                assert groups_hi is not None and perm_hi is not None and groups_lo is not None and perm_lo is not None
-                g_h, loc_h = find_group(groups_hi, int(perm_hi[e]))
-                if g_h.g_idx in (0, 1):
-                    g, loc, tag = g_h, loc_h, "hi"
-                else:
-                    g, loc = find_group(groups_lo, int(perm_lo[e]))
-                    tag = "lo"
-                    if g.g_idx in (0, 1):
-                        cold_in_lo_g01 += 1
             else:
                 assert groups_lo is not None and perm_lo is not None
                 g, loc = find_group(groups_lo, int(perm_lo[e]))
@@ -411,9 +395,6 @@ def plan_pack(
                 max_gu_t = gu_t
                 max_d_t = d_t
             total_bytes += bb
-
-        if use_hi_hot and cold_in_lo_g01 > 0:
-            raise ValueError(f"L{l:02d}: {cold_in_lo_g01} cold 2.7bpw experts fell into g0/g1 of 1.75bpw")
 
         layout_lines.append(f"{l} {max_gu_t} {max_d_t} {layer_off} {max_blob} {max_gu_t}")
         for e, ch in enumerate(choices):
@@ -583,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stq-hi", type=Path, default=None, help="Higher-rate STQ-Trellis directory (e.g. STQ-2.7bpw) for hybrid modes")
     ap.add_argument(
         "--hybrid",
-        choices=("none", "hot173-loop", "full-loop-coda"),
+        choices=("none", "full-loop-coda"),
         default="none",
         help="Hybrid bit-budget mode (default: none)",
     )
