@@ -1,4 +1,5 @@
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -739,6 +740,11 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     set_diag_dump(req.diag_dump);
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
+        program::log_vram_reserve("basalt deepseek41", reserve);
+        tiers_.vram_reserve_mib = reserve.mib;
+    }
     gpus_ = req.gpus;
     drafter_card_ = 0;
     split_dsp_head_ = split_dsp_card0_ = 0;
@@ -863,6 +869,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
+    batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;
 }
