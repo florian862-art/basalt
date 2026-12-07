@@ -1,0 +1,36 @@
+{
+ "n": 20,
+ "pass": 16,
+ "cap_hits": 3,
+ "mean_completion_tokens": 18801.7,
+ "wall_h": 1.2406944444444445,
+ "by": {
+  "difficulty": {
+   "easy": {
+    "n": 4,
+    "pass_at_1": 1.0
+   },
+   "hard": {
+    "n": 10,
+    "pass_at_1": 0.6
+   },
+   "medium": {
+    "n": 6,
+    "pass_at_1": 1.0
+   }
+  },
+  "platform": {
+   "atcoder": {
+    "n": 12,
+    "pass_at_1": 0.6666666666666666
+   },
+   "leetcode": {
+    "n": 8,
+    "pass_at_1": 1.0
+   }
+  }
+ },
+ "pass_at_1": 0.8,
+ "empty_answers": 2,
+ "pass_lenient": 16
+}

@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "alias": "qwen38",
+      "gpu": "0,1",
+      "gpu-mode": "peer",
+      "prefill": "auto",
+      "resident-experts": true,
+      "max-context": 262144,
+      "kv": "int8",
+      "fit-max-tokens": true,
+      "max-running": 1,
+      "spec": 8,
+      "vram-reserve-mib": 300,
+      "conversation-cache-mib": 0,
+      "conversation-cache-slots": 0,
+      "temperature": 1.0,
+      "top-p": 0.95,
+      "top-k": 20
+      , "loop-adapter": "/models/adapters/Looped-Qwen3.8-Flash-Next/merged_v31/ckpt_final.safetensors", "loop-passes": 2, "loop-cd-omega": 0.25, "loop-cd-decay-start": 6000, "loop-cd-decay-end": 12000, "loop-cd-min-omega": 0.0, "loop-cd-answer-omega": 0.0
+    }
+  ],
+  "engine": {
+    "pool-affinity": "auto",
+    "pool-workers": 15,
+    "peer-reserve-mib": 420,
+    "ram-reserve-mib": 8192,
+    "conversation-cache-disk-mib": 0,
+    "answer-room": 0
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 18081,
+    "allowed-host": "*",
+    "max-payload-mib": 64
+  }
+}

@@ -1,0 +1,8 @@
+# Large LiveCodeBench v6 dataset (download via README command, ~129 MB)
+test6.jsonl
+data/
+runs/
+__pycache__/
+*.pyc
+api_key.txt
+*.pid
