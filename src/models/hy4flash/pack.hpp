@@ -40,7 +40,24 @@ struct TensorRef {
 struct ExpertLayer {
     bool present = false;
     int gu_type = 0, d_type = 0;
-    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section; blob_bytes = max blob for v8
+    /// v8: per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform layers.
+    std::vector<int> expert_gu_type, expert_d_type;
+    std::vector<uint64_t> expert_off, expert_bytes;
+
+    bool has_per_expert() const { return !expert_bytes.empty(); }
+    int gu_type_of(int e) const { return has_per_expert() ? expert_gu_type[(size_t) e] : gu_type; }
+    int d_type_of(int e) const { return has_per_expert() ? expert_d_type[(size_t) e] : d_type; }
+    uint64_t blob_size(int e) const { return has_per_expert() ? expert_bytes[(size_t) e] : blob_bytes; }
+    uint64_t blob_offset(int e) const {
+        return offset + (has_per_expert() ? expert_off[(size_t) e] : (uint64_t) e * blob_bytes);
+    }
+    uint64_t total_bytes(int n_expert) const {
+        if (!has_per_expert()) return blob_bytes * (uint64_t) n_expert;
+        uint64_t s = 0;
+        for (uint64_t b : expert_bytes) s += b;
+        return s;
+    }
 };
 
 /// The Engram hash constants and table.
@@ -74,6 +91,13 @@ struct Pack {
         return find("blk." + std::to_string(layer) + "." + suffix);
     }
 };
+
+/// Parses a pack's `experts.layout` text into per-layer entries (`g.n_layers` of them, the dense lead layers absent).
+/// A `# experts v<N>` header, then one line per expert layer `<l> <off> <bytes> <gu> <d> [<up>]`; v8 adds one line per
+/// expert `e <l> <expert> <gu> <d> <up> <bytes>` with the layer's bytes the widest blob and the blobs packed one after
+/// another from the layer's offset (`section_bytes` the experts section's size). False with `err` on a malformed file.
+bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
+                          std::vector<ExpertLayer>& out, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Hy4-flash pack, is malformed or has a layout this
 /// engine does not run.

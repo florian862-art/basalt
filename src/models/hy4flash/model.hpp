@@ -134,6 +134,9 @@ public:
     const std::string& diag_dump() const { return diag_dump_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
+    /// Any layer's routed experts in the EXL3 or STQ-PAIR1 families (experts.layout v6-v8 types 160+/192+): the decode
+    /// takes FP32 activation rows and the prompt path dequantizes to FP16 instead of reading the blobs with MMQ.
+    bool has_stq_layers() const { return stq_pack_; }
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
@@ -169,6 +172,7 @@ private:
     mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
     bool fp8_ = false, f32_ = false;
+    bool stq_pack_ = false;                   ///< plan(): some layer's routed experts are EXL3 or STQ-PAIR1
     int diag_rows_ = 0;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DflyWeights> dfly_;   // DFLY HOOK
