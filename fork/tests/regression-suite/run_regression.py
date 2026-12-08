@@ -421,10 +421,10 @@ def run_source_canaries(src: Path) -> list[CheckResult]:
         ),
         (
             "serve_thinking_stagnation_guards",
-            "r15-loop",
+            "#1433 + #1859",
             "serve/config.py",
-            lambda txt: "thinking-max-codeblocks" in txt and "thinking-repeat-chars" in txt,
-            "Server thinking stagnation guards (--thinking-max-codeblocks / --thinking-repeat-chars) present",
+            lambda txt: "thinking-max-codeblocks" in txt and "thinking-loop-passage" in txt,
+            "Server thinking guards (--thinking-max-codeblocks / --thinking-loop-passage) present",
         ),
     ]
     out: list[CheckResult] = []
