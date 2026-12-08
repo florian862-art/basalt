@@ -135,6 +135,11 @@ generated token.
 
 - **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
   (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
+- **Repeated passages:** the server keeps the last 8192 thinking tokens (`thinking-loop-passage`) and every 256 tokens,
+  once it holds half of them, counts their 16-token stretches that it already holds twice. When those are 40% of the
+  stretches, the thinking is closed the same way and the model answers. A loop of a passage up to about a third of the
+  window reaches that; a passage written out twice (a draft and the final version) never counts. The console says
+  `thinking repeated a passage (N% of the last 8192 thinking tokens), ending it`.
 - **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.

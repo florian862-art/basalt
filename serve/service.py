@@ -32,6 +32,7 @@ from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
+from serve.passage_loop import PassageLoop
 
 
 def meminfo_mib(field: str) -> int | None:
@@ -289,6 +290,7 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.thinking_loop_passage = 8192                # the thinking tokens the passage-loop guard watches (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
@@ -1890,6 +1892,8 @@ class Service:
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    passage = PassageLoop(self.thinking_loop_passage) if self.thinking_loop_passage else None
+                    passage_hit = None                  # the passage guard's score, until the thinking can be closed
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
@@ -2017,8 +2021,11 @@ class Service:
                                 if parser.state == "reasoning":
                                     run_n = run_n + 1 if t == run_id else 1
                                     run_id = t
+                                    if passage is not None and passage_hit is None:
+                                        passage_hit = passage.push(t)
                                 else:
                                     run_n = 0
+                                    passage_hit = None
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -2069,6 +2076,12 @@ class Service:
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
                                     loop_reason = think_stagnated or f"repeated one token {run_n} times"
+                                    think_fences, think_fence_carry = 0, ""
+                                    passage_hit = None
+                                    break
+                                if (passage_hit is not None and parser.state == "reasoning" and not parser.buf
+                                        and not detok.pending()):
+                                    wrap = looped = True
                                     think_fences, think_fence_carry = 0, ""
                                     break
                                 if reopen_force:
@@ -2226,7 +2239,12 @@ class Service:
                                 break                   # no room to answer: "length"
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
+                            elif looped and passage_hit is not None:
+                                print(f"[server] thinking repeated a passage ({passage_hit:.0f}% of the last "
+                                      f"{self.thinking_loop_passage} thinking tokens), ending it", flush=True)
+                                passage, passage_hit = PassageLoop(self.thinking_loop_passage), None
                             elif looped:
+                                passage = PassageLoop(self.thinking_loop_passage) if passage is not None else None
                                 print(f"[server] thinking {loop_reason or f'repeated one token {run_n} times'}, ending it", flush=True)
                             elif reopened:
                                 print(f"[server] thinking reopened after {thinking_n} tokens with no answer or call, closing it and forcing a call", flush=True)
