@@ -227,6 +227,9 @@ private:
     std::unique_ptr<ngram::PleReader> engram_;
     std::unique_ptr<DsLoopAdapter> loop_adapter_;
     uint64_t loop_plan_bytes_ = 0;   ///< adapter weight + extra pass SWA ring bytes on head_card (for split_spec)
+    int loop_plan_core_start_ = 0;   ///< loop adapter core [start, end) and passes (for split_place drafter weighting)
+    int loop_plan_core_end_ = 0;
+    int loop_plan_passes_ = 0;
 };
 
 }  // namespace basalt::models::deepseek41

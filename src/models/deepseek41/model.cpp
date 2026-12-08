@@ -619,7 +619,8 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
             el.has_per_expert() ? (el.total_bytes(g.n_expert) / (uint64_t) el.expert_bytes.size()) : el.blob_bytes;
     }
     uint64_t expert_slot_bytes[2] = {0, 0};
-    ctxp::mean_expert_slot_bytes(layer_avg_blob, cut_l, expert_slot_bytes);
+    ctxp::weighted_expert_slot_bytes(layer_avg_blob, cut_l, loop_plan_core_start_, loop_plan_core_end_,
+                                     loop_plan_passes_, expert_slot_bytes);
     const uint64_t room[2] = {split_room_.size() > 0 ? split_room_[0] : 0,
                               split_room_.size() > 1 ? split_room_[1] : 0};
     if (forced_card0)
@@ -745,6 +746,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     tier_n_ = {g.n_layers, g.n_layers};
     loop_adapter_.reset();
     loop_plan_bytes_ = 0;
+    loop_plan_core_start_ = 0;
+    loop_plan_core_end_ = 0;
+    loop_plan_passes_ = 0;
     std::unique_ptr<DsLoopBundleHost> loop_host;
     int loop_run_passes = req.loop_passes > 0 ? req.loop_passes : 2;
     if (!req.loop_adapter.empty()) {
@@ -776,6 +780,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         const uint64_t scratch_b = 4ull * (uint64_t) kMaxRows *
                                    (8ull * n_e + 24ull + entry_f + (uint64_t) (kAttnGroups + 1) * (uint64_t) std::max(loop_host->lora_rank, 1));
         loop_plan_bytes_ = ds41_loop_host_weight_bytes(*loop_host) + extra_rings + scratch_b;
+        loop_plan_core_start_ = loop_host->core_start;
+        loop_plan_core_end_ = loop_host->core_end;
+        loop_plan_passes_ = loop_run_passes;
     }
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
