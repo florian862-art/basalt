@@ -120,6 +120,15 @@ dual 16 GB Blackwell split):
 | Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | 0.209 | - | ~3.21 | 86.14% | - |
 | 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | 0.23735 | 0.03671 | 3.7949 | 85.08% | 0.32346 |
 
+### STQ packs
+
+Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) keep the published pack's dense Q8_0 trunk, E4M3 Engram table, `SigLIP2` vision projector and `DFly2` drafter and quantize the 41 MoE layers' 512 routed experts (`1536 × 1536`) directly from BF16 with Full-LDLQ + sequential SwiGLU (`clamp=10.0`) `cw`-compensation. Measured on the same FP32-epsilon BF16 base (`hy4flash-bf16-base.kld`, base PPL 18.4162, 100 chunks, 25,500 rows, T 1, `--kv fp8`, dual 16 GB Blackwell split):
+
+| Pack | Avg bpw | Routed experts | Disk | Mean KLD | Median KLD | p99 KLD | Top-1 | PPL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` | 4.000 | 69.55 GiB | 138.59 GiB | 0.17409 | 0.02405 | 2.8696 | 87.05% | 19.6606 |
+| Official `Hy4-flash-NVFP4` (above) | ~4.5 | 77.8 GiB | 147.8 GiB | 0.209 | - | ~3.21 | 86.14% | 17.484 |
+
 ### The Engram gate's epsilon
 
 The gate norms the stream and the key with FP32's machine epsilon, as Maya and Strata do. bf16's

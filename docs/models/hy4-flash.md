@@ -34,6 +34,20 @@ drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant
 | Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
 | [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
 
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize routed experts directly from Tencent's BF16 checkpoint while keeping the same Q8_0 dense trunk, `59.01 GiB` E4M3 Engram table (`--ple-io direct` on SSD), BF16 head, `SigLIP2` vision projector and `DFly2` drafter. Published on [Hugging Face](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) ([precision](../precision/hy4-flash.md#stq-packs)):
+
+| Pack | Routed experts avg bpw | Routed experts | File size | System RAM |
+|---|---:|---:|---:|---|
+| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` | 4.00 | 69.55 GiB (`-10.6%` vs NVFP4) | 138.59 GiB | 96 to 128 GB (64 GB with SSD spill) |
+
+EXL3/STQ packs run on a single GPU or two-GPU `--gpu-mode split` (`--gpu-mode peer` is refused at start):
+
+```sh
+bin/basalt serve Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt --gpu 0,1 --gpu-mode split --kv fp8 --ple-io direct
+```
+
 ## Architecture
 
 The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four identity hyper-connection streams.
