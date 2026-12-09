@@ -1,6 +1,7 @@
 // src/models/hy4flash/pack_test.cpp - the experts.layout parser (v6, v7 and v8's per-expert lines) and the CPU experts'
 // PAIR1 format, with hand-computed blob sizes. No GPU.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "models/hy4flash/pack.hpp"
 
 #include <cstdio>
@@ -37,8 +38,9 @@ constexpr uint64_t kBlobRate24 = 1345536;
 constexpr uint64_t kBlobRate28 = 1552128;
 constexpr uint64_t kBlobRate32 = 1758720;
 constexpr uint64_t kBlobRate36 = 1965312;
-// rate 40 (200): 1536 * 1536 * 40 / 128 per matrix, the same tail.
+// rate 40 (200) and rate 64 (212): 1536 * 1536 * n / 128 per matrix, the same tail.
 constexpr uint64_t kBlobRate40 = 2230272;
+constexpr uint64_t kBlobRate64 = 3557376;
 
 }  // namespace
 
@@ -127,21 +129,31 @@ int main() {
     check(!parse_experts_layout("# experts v8\n4 x 192 0 1345536 192\n", g, section, out, err), "v8: a malformed line is refused");
 
     // The CPU experts' PAIR1 format (expert_tier builds one per expert with the layer's SwiGLU limit): the blob's parts
-    // at hand-computed places, and the limit arriving as the format's clamp.
+    // at hand-computed places, and the limit arriving as the format's clamp. PAIR1 CPU kernels are x86-only.
     basalt::kernels::cpu::NativeFmt f;
-    if (basalt::kernels::cpu::native_fmt(192, 192, 1536, 1536, f, err, 10.0f)) {
-        check(f.bytes == kBlobRate24, "PAIR1: the blob's exact bytes match the layout's");
-        check(f.up_off == 442368 && f.down_off == 2 * 442368, "PAIR1: gate, up and down at hand-computed places");
-        check(f.tail == 6 * (1536 + 1536), "PAIR1: the six fp16 vectors' tail");
-        check(f.swiglu_limit == 10.0f, "PAIR1: the layer's SwiGLU limit reaches the format");
+    if constexpr (!basalt::platform::kX86) {
+        check(!basalt::kernels::cpu::native_fmt(192, 192, 1536, 1536, f, err, 10.0f),
+              "PAIR1: native_fmt is refused on non-x86 builds");
     } else {
-        check(false, "PAIR1: native_fmt accepts the pair (" + err + ")");
+        if (basalt::kernels::cpu::native_fmt(192, 192, 1536, 1536, f, err, 10.0f)) {
+            check(f.bytes == kBlobRate24, "PAIR1: the blob's exact bytes match the layout's");
+            check(f.up_off == 442368 && f.down_off == 2 * 442368, "PAIR1: gate, up and down at hand-computed places");
+            check(f.tail == 6 * (1536 + 1536), "PAIR1: the six fp16 vectors' tail");
+            check(f.swiglu_limit == 10.0f, "PAIR1: the layer's SwiGLU limit reaches the format");
+        } else {
+            check(false, "PAIR1: native_fmt accepts the pair (" + err + ")");
+        }
+        basalt::kernels::cpu::NativeFmt f2;
+        check(!basalt::kernels::cpu::native_fmt(192, 160, 1536, 1536, f2, err, 0.f),
+              "PAIR1: gate and down of different trellis families are refused");
+        basalt::kernels::cpu::NativeFmt f3;
+        check(basalt::kernels::cpu::native_fmt(200, 200, 1536, 1536, f3, err, 0.f) && f3.bytes == kBlobRate40 &&
+                  f3.swiglu_limit == 0.f,
+              "PAIR1: rate 40 at the hand-computed size, no clamp");
+        basalt::kernels::cpu::NativeFmt f4;
+        check(basalt::kernels::cpu::native_fmt(212, 212, 1536, 1536, f4, err, 10.0f) && f4.bytes == kBlobRate64 &&
+                  f4.swiglu_limit == 10.0f,
+              "PAIR1: rate 64 (4.000 bpw) at the hand-computed size with clamp");
     }
-    basalt::kernels::cpu::NativeFmt f2;
-    check(!basalt::kernels::cpu::native_fmt(192, 160, 1536, 1536, f2, err, 0.f),
-          "PAIR1: gate and down of different trellis families are refused");
-    basalt::kernels::cpu::NativeFmt f3;
-    check(basalt::kernels::cpu::native_fmt(200, 200, 1536, 1536, f3, err, 0.f) && f3.bytes == kBlobRate40 && f3.swiglu_limit == 0.f,
-          "PAIR1: rate 40 at the hand-computed size, no clamp");
     return failures ? 1 : 0;
 }

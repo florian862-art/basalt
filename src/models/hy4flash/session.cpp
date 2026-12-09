@@ -3857,8 +3857,10 @@ private:
         const int E = g_.n_embd;
         const int tl = l - tier_lo_c_;
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
-        const kernels::NativeExpertLayout lay = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
-        if (lay.bytes != el.blob_bytes) {
+        const bool exl3 = layer_is_exl3(el);
+        const kernels::NativeExpertLayout lay =
+            exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
+        if (!exl3 && !el.has_per_expert() && lay.bytes != el.blob_bytes) {
             err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
             return false;
         }
