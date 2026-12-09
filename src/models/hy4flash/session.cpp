@@ -249,6 +249,7 @@ public:
         for (int c = 0; c < (split_ ? 2 : 1); ++c) {   // the card-bound products, each on its own card: the chunk buffers
             set_card(c);                              // and ring, the slot state and graphs, the streams and events
             if (copy_) cudaStreamSynchronize(copy_);
+            if (dq_st_) cudaStreamSynchronize(dq_st_);
             if (ids_st_) cudaStreamSynchronize(ids_st_);
             if (stream_) cudaStreamSynchronize(stream_);
             if (ra_st_) cudaStreamSynchronize(ra_st_);
@@ -913,9 +914,11 @@ public:
         }
         if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
         else if (max_rows > 0) want = std::min(want, max_rows);
-        // When every expert is already on the main card and MMQ reads them zero-copy (no read-past padding), keep the expert
-        // tier intact and skip the expert ring: zero D2D copies, zero lending, and zero post-prompt restore.
-        if (tier_ && tier_->all_on_main() && all_layers_zero_copy()) {
+        // When every expert is already on the main card and the prompt reads them zero-copy (MMQ without read-past padding,
+        // or STQ which never uses the uniform-stride ring), keep the expert tier intact and skip the ring: zero D2D copies,
+        // zero lending, and zero post-prompt restore.
+        const bool all_stq = all_card_layers_exl3();
+        if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
             for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
                 std::string e;
                 if (make_bufs(big_, R, e)) {
@@ -925,7 +928,7 @@ public:
                 }
             }
         }
-        const bool ringed = total >= kRingRows && tier_ && !ring_;
+        const bool ringed = total >= kRingRows && tier_ && !ring_ && !all_stq;
         const int rcap = ringed ? ring_target_cap(want) : 0;
         // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
         // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
@@ -1030,6 +1033,8 @@ public:
     void release_prompt_card() {
         if (!big_.rows) return;
         ring_join();
+        if (copy_) cudaStreamSynchronize(copy_);
+        if (dq_st_) cudaStreamSynchronize(dq_st_);
         if (ids_st_) cudaStreamSynchronize(ids_st_);
         cudaStreamSynchronize(stream_);
         basalt::log::info("basalt hy4flash", "prompt time: %.0f ms queued ahead of the MoE (attention, dense), "
@@ -2693,6 +2698,12 @@ private:
         if (tier_n_c_ <= 0) return false;
         for (int l = tier_lo_c_; l < tier_lo_c_ + tier_n_c_; ++l)
             if (!layer_zero_copy(m_.pack().experts[(size_t) l])) return false;
+        return true;
+    }
+    bool all_card_layers_exl3() const {
+        if (tier_n_c_ <= 0) return false;
+        for (int l = tier_lo_c_; l < tier_lo_c_ + tier_n_c_; ++l)
+            if (!layer_is_exl3(m_.pack().experts[(size_t) l])) return false;
         return true;
     }
     size_t expert_past() const {
@@ -4459,6 +4470,10 @@ private:
         const float limit = g_.clamp_exp[(size_t) l];
         uint16_t* const x_f16 = (uint16_t*) xq1_;
         uint16_t* const h_f16 = (uint16_t*) xq2_;
+        if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
+            err = "cuBLAS stream failed in the STQ prompt";
+            return false;
+        }
         // Batch experts so each BT.tok upload stays <= kLaunchRows (handles R > 2048 chunks cleanly).
         for (size_t u0 = 0; u0 < used.size();) {
             const int64_t batch_off = by_off_[(size_t) used[u0]];
@@ -4498,6 +4513,7 @@ private:
                 Stage* staged = nullptr;
                 if (src.dev) {
                     blob_dev = src.dev;
+                    ++n_stage_dev_;
                 } else {
                     const size_t sslot = (size_t) (stq_stage_seq_++ & 1);
                     Stage& B = stq_stage_[sslot];
@@ -4505,6 +4521,7 @@ private:
                     cudaStreamWaitEvent(copy_, B.done, 0);   // the slot's last reader (any stream) has landed
                     if (src.pinned) {
                         cudaMemcpyAsync(B.blobs, src.pinned, (size_t) el.blob_size(e), cudaMemcpyHostToDevice, copy_);
+                        ++n_stage_bus_;
                     } else {
                         // Host-fence the prior H2D copy from stq_stage_host_[sslot] before pread overwrites it.
                         cudaEventSynchronize(B.copied);
@@ -4536,10 +4553,6 @@ private:
                 cudaEventRecord(dq_done_[d], dq_st_);
                 if (staged) cudaEventRecord(staged->done, dq_st_);
                 cudaStreamWaitEvent(st, dq_done_[d], 0);
-                if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
-                    err = "cuBLAS stream failed in the STQ prompt";
-                    return false;
-                }
                 for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
                     const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
                     gather_f32_to_f16(xlat_, BT.tok + local_off + r0, x_f16, nc, L, st);
