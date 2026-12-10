@@ -2261,6 +2261,23 @@ private:
     // A decode row's products (a session's window, or a batch window of any rows) take the single-row kernels' arithmetic; a
     // prompt chunk of more rows takes MMQ. The class, not the count, picks it: a row's bits are the same in any window.
     bool win(int R) const { return R <= kMaxWindow || !bsegs_.empty(); }
+    // q8x_mmvq over R rows of the quantized xn_, 8 columns a launch (a column's dots are its own)
+    void q8x_rows(const Q8xMat* mats, int n, int n_in, int R) {
+        if (R <= kMaxWindow) {
+            q8x_mmvq(mats, n, n_in, R, stream_);
+            return;
+        }
+        const size_t xrow = bk::native_q8_1_bytes(n_in, 1);
+        for (int c0 = 0; c0 < R; c0 += kMaxWindow) {
+            Q8xMat m[kQ8xMats];
+            for (int i = 0; i < n; ++i) {
+                m[i] = mats[i];
+                m[i].x = (const uint8_t*) mats[i].x + (size_t) c0 * xrow;
+                m[i].y = mats[i].y + (size_t) c0 * mats[i].n_out;
+            }
+            q8x_mmvq(m, n, n_in, std::min(kMaxWindow, R - c0), stream_);
+        }
+    }
     const DevTensor* T(int l, const char* s) const { return m_.tensor(l, s); }
     const float* F(int l, const char* s) const { return (const float*) m_.tensor(l, s)->ptr; }
 
@@ -2404,12 +2421,20 @@ private:
     static constexpr int kAttend = 32;    // the attention over the cells alone (a batch runs it per segment, between its graphs)
     static constexpr int kTail = 64;      // with kOutput: the output alone, the attention over the cells already run
     bool attn_q8x_base(int l, int R) const {
-        return win(R) && g_.n_embd == 3072 && T(l, "attn_q_a.weight")->type == 8 && T(l, "attn_kv_a_mqa.weight")->type == 8;
+        const DevTensor* wqa = T(l, "attn_q_a.weight");
+        const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
+        return win(R) && g_.n_embd == 3072 && wqa->type == 8 && !wqa->q8_planes && wkv->type == 8 && !wkv->q8_planes;
     }
     // Fuse attn_gate into q8x_mmvq only for narrow windows (R <= 2): at wider verify windows (R >= 3),
     // native_mmvq's higher occupancy on the wide 3072->16384 gate matrix outperforms hy4_q8x_kernel.
-    bool attn_gate_fused(int l, int R) const { return R <= 2 && attn_q8x_base(l, R) && T(l, "attn_gate.weight")->type == 8; }
-    bool indexer_k_fused(int l, int R) const { return !g_.swa[(size_t) l] && attn_q8x_base(l, R) && T(l, "indexer.attn_k.weight")->type == 8; }
+    bool attn_gate_fused(int l, int R) const {
+        const DevTensor* wg = T(l, "attn_gate.weight");
+        return R <= 2 && attn_q8x_base(l, R) && wg->type == 8 && !wg->q8_planes;
+    }
+    bool indexer_k_fused(int l, int R) const {
+        const DevTensor* wk = T(l, "indexer.attn_k.weight");
+        return !g_.swa[(size_t) l] && attn_q8x_base(l, R) && wk->type == 8 && !wk->q8_planes;
+    }
 
     bool attention_step(int l, int64_t pos0, int R, int step, std::string& err, int phases = kAll) {
         const int H = g_.heads[(size_t) l];
