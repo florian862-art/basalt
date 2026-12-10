@@ -470,6 +470,12 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 // dequant take each expert's own rate) or all plain quant types sharing the layer line's pair
                 // (every uniform launch and the MMQ prompt path read the layer-level types).
                 const bool fam0 = is_exl3_type(e.gu_type_of(0));
+                const bool pair0 = kernels::cpu::stq_pair_supported(e.gu_type_of(0));
+                if (is_exl3_type(e.gu_type) != fam0 || is_exl3_type(e.d_type) != fam0 ||
+                    (fam0 && (kernels::cpu::stq_pair_supported(e.gu_type) != pair0 ||
+                              kernels::cpu::stq_pair_supported(e.d_type) != pair0)))
+                    return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
+                                             " layer-line types do not match its per-expert codebook family"};
                 std::set<int> gu_types, d_types;
                 for (int ex = 0; ex < g.n_expert; ++ex) {
                     gu_types.insert(e.gu_type_of(ex));
@@ -479,6 +485,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                     if (is_exl3_type(e.gu_type_of(ex)) != fam0)
                         return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
                                                  " mixes EXL3/STQ and plain experts (one layer runs one family)"};
+                    if (fam0 && kernels::cpu::stq_pair_supported(e.gu_type_of(ex)) != pair0)
+                        return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
+                                                 " mixes EXL3-mul1 and STQ-PAIR1 experts (one layer runs one codebook)"};
                     if (!fam0 && (e.gu_type_of(ex) != e.gu_type || e.d_type_of(ex) != e.d_type))
                         return {model::Status::Error, "hy4flash: layer " + std::to_string(l) + " expert " + std::to_string(ex) +
                                                  "'s types differ from the layer line, which the prompt path reads"};

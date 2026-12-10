@@ -119,6 +119,7 @@ static_assert(sizeof(WidePut) <= 4 * 4 * kPutWordsWide, "a batch window's plan f
 constexpr int kStqChunkRows = 2048;    // row sub-chunk for the STQ prompt's FP16 GEMMs (fits the FP16 activation buffers and stq_gu_)
 constexpr int kStqFusedRows = 24;      // experts with at most this many rows run fused exl3_expert_grouped (no FP16 materialization)
 constexpr int kStqMaxBuckets = 32;     // rate buckets of one v8 grouped dispatch (a layer's distinct gate/up and down types)
+static_assert(kLaunchRows >= kStqChunkRows, "STQ prompt sub-chunk fits stage.tok");
 
 inline bool is_exl3_type(int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); }
 inline bool layer_is_exl3(const ExpertLayer& el) {
@@ -2952,10 +2953,15 @@ private:
     bool copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err) {
         return copy_from_file_into(tl, to, s, nullptr, err);
     }
-    // With `host` (kStageExperts blobs of pinned memory of at least the layer's stride), the reads land there instead:
-    // the prompt STQ path stages one expert into its own slot's twin (file_copied_ stays for the shared buffers).
+    // With `host` (one blob of pinned memory of at least the layer's stride, `to.size() <= 1`), the read lands there
+    // instead: the prompt STQ path stages one expert into its own slot's twin (file_copied_ stays for the shared buffers).
     bool copy_from_file_into(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, uint8_t* host,
-                             std::string& err) {        std::lock_guard<std::mutex> g(file_mu_);
+                             std::string& err) {
+        if (host && to.size() > 1) {
+            err = "copy_from_file_into: single-blob host buffer takes at most one expert";
+            return false;
+        }
+        std::lock_guard<std::mutex> g(file_mu_);
         if (!file_open(err)) return false;
         const double t0 = now_ms();
         int dev = m_.device();
@@ -4474,27 +4480,34 @@ private:
             err = "cuBLAS stream failed in the STQ prompt";
             return false;
         }
-        // Batch experts so each BT.tok upload stays <= kLaunchRows (handles R > 2048 chunks cleanly).
+        // Batch experts so each BT.tok upload stays <= kLaunchRows. Single hot experts with ne > kLaunchRows run solo
+        // and upload BT.tok per kStqChunkRows slice.
         for (size_t u0 = 0; u0 < used.size();) {
             const int64_t batch_off = by_off_[(size_t) used[u0]];
+            const int64_t ne0 = (int64_t) (by_off_[(size_t) used[u0] + 1] - by_off_[(size_t) used[u0]]);
+            const bool solo_large = ne0 > (int64_t) kLaunchRows;
             size_t u1 = u0;
             int64_t batch_rows = 0;
-            while (u1 < used.size()) {
-                const int e_next = used[u1];
-                const int64_t ne_next = (int64_t) (by_off_[(size_t) e_next + 1] - by_off_[(size_t) e_next]);
-                if (ne_next > (int64_t) kLaunchRows) {
-                    err = "STQ prompt single expert rows (" + std::to_string(ne_next) + ") exceed launch staging capacity";
-                    return false;
+            if (solo_large) {
+                batch_rows = ne0;
+                u1 = u0 + 1;
+            } else {
+                while (u1 < used.size()) {
+                    const int e_next = used[u1];
+                    const int64_t ne_next = (int64_t) (by_off_[(size_t) e_next + 1] - by_off_[(size_t) e_next]);
+                    if (ne_next > (int64_t) kLaunchRows) break;
+                    if (u1 > u0 && batch_rows + ne_next > (int64_t) kLaunchRows) break;
+                    batch_rows += ne_next;
+                    ++u1;
                 }
-                if (u1 > u0 && batch_rows + ne_next > (int64_t) kLaunchRows) break;
-                batch_rows += ne_next;
-                ++u1;
             }
             Stage& BT = stage_[launch_++ & 1];
-            if (pinned_host) {
-                cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) batch_rows * 4, cudaMemcpyHostToDevice, st);
-            } else {
-                put_i32(BT.tok, tok_h + batch_off, (size_t) batch_rows);
+            if (!solo_large) {
+                if (pinned_host) {
+                    cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) batch_rows * 4, cudaMemcpyHostToDevice, st);
+                } else {
+                    put_i32(BT.tok, tok_h + batch_off, (size_t) batch_rows);
+                }
             }
             for (size_t i = u0; i < u1; ++i) {
                 const int e = used[i];
@@ -4555,7 +4568,16 @@ private:
                 cudaStreamWaitEvent(st, dq_done_[d], 0);
                 for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
                     const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
-                    gather_f32_to_f16(xlat_, BT.tok + local_off + r0, x_f16, nc, L, st);
+                    const int32_t* chunk_tok = BT.tok + local_off + r0;
+                    if (solo_large) {
+                        if (pinned_host) {
+                            cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * 4, cudaMemcpyHostToDevice, st);
+                        } else {
+                            put_i32(BT.tok, tok_h + epos + r0, (size_t) nc);
+                        }
+                        chunk_tok = BT.tok;
+                    }
+                    gather_f32_to_f16(xlat_, chunk_tok, x_f16, nc, L, st);
                     if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * F, nc, L, &one, dq_gu_[d], CUDA_R_16F, L,
                                      x_f16, CUDA_R_16F, L, &zero, stq_gu_, CUDA_R_32F, 2 * F, CUBLAS_COMPUTE_32F,
                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
@@ -4798,7 +4820,7 @@ private:
         };
         // a v8 EXL3/STQ layer: one compact plan of all its rates travels in one wide put_words launch, and the grouped
         // kernel makes one exl3_in/mid/out pass across every rate, with the entries' rows at a word offset behind it
-        const auto dispatch_v8 = [&](bool fetched, void* dev_plan) {
+        const auto dispatch_v8 = [&](bool fetched, void* dev_plan) -> bool {
             uint32_t words[kMaxV8Words];
             unsigned long long ptr[core::ExpertTier::kMaxK];
             int32_t gstart[core::ExpertTier::kMaxK + 1];
@@ -4821,7 +4843,7 @@ private:
                 for (int j = start[i]; j < start[i + 1]; ++j) ++ne;
                 ++ng;
             }
-            if (ng == 0) return;
+            if (ng == 0) return true;
             gstart[ng] = ne;
             int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
             kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
@@ -4829,12 +4851,20 @@ private:
             bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
             for (int g0i = 0; g0i < ng; ++g0i) {
                 if (!gdone[g0i]) {
+                    if (n_gu >= kStqMaxBuckets) {
+                        err = "hy4flash: too many distinct STQ gate/up rates in decode window";
+                        return false;
+                    }
                     const int t = gu_t_of[g0i], off = gpos;
                     for (int g = g0i; g < ng; ++g)
                         if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
                     gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0i]};
                 }
                 if (!ddone[g0i]) {
+                    if (n_d >= kStqMaxBuckets) {
+                        err = "hy4flash: too many distinct STQ down rates in decode window";
+                        return false;
+                    }
                     const int t = d_t_of[g0i], off = dpos;
                     for (int g = g0i; g < ng; ++g)
                         if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
@@ -4845,6 +4875,10 @@ private:
             const int off_start = 2 * ng, off_ng = off_start + ng + 1, off_dst = off_ng + 1, off_tok = off_dst + ne;
             const int off_vec = off_tok + ne, off_dn = off_vec + ng, off_gui = off_dn + ng, off_di = off_gui + ng;
             const int total_words = off_di + ng;
+            if (total_words > kMaxV8Words) {
+                err = "hy4flash: STQ v8 decode plan exceeds staging capacity";
+                return false;
+            }
             std::memcpy(words, ptr, (size_t) ng * 8);
             std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
             words[off_ng] = (uint32_t) ng;
@@ -4871,6 +4905,7 @@ private:
                                             (const int32_t*) (dp + off_tok), dp + off_vec, dp + off_dn,
                                             (const int32_t*) (dp + off_gui), gu_b, n_gu, (const int32_t*) (dp + off_di), d_b, n_d,
                                             ne, (const float*) act_buf, ex_scr_, ex_rows_, st, g_.clamp_exp[(size_t) l]);
+            return true;
         };
         Put& put = *(Put*) put_host(sizeof(Put));
         int ne = 0;
@@ -4880,7 +4915,10 @@ private:
                                                                     : d_rows_ + (size_t) r * L);
         if (exl3) {
             put_words(put.rows, rowptr_d_, G * K * 2, st);
-            dispatch_v8(false, ex_plan_);
+            if (!dispatch_v8(false, ex_plan_)) {
+                if (n_fetched) tier_->release_fetch(st);
+                return false;
+            }
         } else {
             const int nhits = make_plan(put.plan, false, ne);
             put_words(&put, ex_plan_, (int) ((offsetof(Put, rows) + (size_t) G * K * 8) / 4), st);
@@ -4890,8 +4928,9 @@ private:
         if (n_fetched) {
             if (exl3) {
                 tier_->await_fetch(st);
-                dispatch_v8(true, ex_plan2_);
+                const bool ok = dispatch_v8(true, ex_plan2_);
                 tier_->release_fetch(st);
+                if (!ok) return false;
             } else {
                 Plan& p2 = put.plan;   // put_words copied the first plan into its launch's parameters
                 const int ng = make_plan(p2, true, ne);

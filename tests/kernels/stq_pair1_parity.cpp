@@ -575,6 +575,18 @@ int clamp_checks() {
                     cpu::exl3_isa_name(isa), kLim, e.rel, e.row, exact ? "BIT-EXACT" : "DIFFER", ok ? "ok" : "FAIL");
         failures += !ok;
     }
+    // Also exercise native_gu_rows / native_down_rows directly (single-threaded / --pool-workers 1 fallback path)
+    std::vector<float> ff0((size_t) FF), ff1((size_t) FF), nat((size_t) 2 * H);
+    const void* act[2] = {x.data(), x.data() + H};
+    float* ffp[2] = {ff0.data(), ff1.data()};
+    const void* hp[2] = {ff0.data(), ff1.data()};
+    float* op[2] = {nat.data(), nat.data() + H};
+    cpu::native_gu_rows(f_clamp, blob.data(), act, 2, ffp, 0, FF);
+    cpu::native_down_rows(f_clamp, blob.data(), hp, 2, op, 0, H);
+    const bool nat_exact = std::memcmp(nat.data(), sc.data(), nat.size() * sizeof(float)) == 0;
+    std::printf("clamped PAIR1 native_gu_rows/native_down_rows (lim=%.1f) vs scalar: %s\n",
+                kLim, nat_exact ? "BIT-EXACT ok" : "FAIL");
+    failures += !nat_exact;
     return failures;
 }
 

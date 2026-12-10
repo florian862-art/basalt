@@ -93,7 +93,7 @@ struct Pack {
 };
 
 /// Parses a pack's `experts.layout` text into per-layer entries (`g.n_layers` of them, the dense lead layers absent).
-/// A `# experts v<N>` header, then one line per expert layer `<l> <off> <bytes> <gu> <d> [<up>]`; v8 adds one line per
+/// A `# experts v<N>` header, then one line per expert layer `<l> <gu> <d> <off> <bytes> [<up>]`; v8 adds one line per
 /// expert `e <l> <expert> <gu> <d> <up> <bytes>` with the layer's bytes the widest blob and the blobs packed one after
 /// another from the layer's offset (`section_bytes` the experts section's size). False with `err` on a malformed file.
 bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
