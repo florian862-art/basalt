@@ -279,7 +279,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     On on(device);
     device_ = device;
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
-    const size_t scratch = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
+    const size_t scratch = scratch_bytes(n_embd, n_ff, exl3_scratch);
     constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows
     marks_.assign(kMarks, nullptr);
     bool made = true;
