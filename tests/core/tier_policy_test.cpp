@@ -651,6 +651,8 @@ int main() {
         // copies-only never exceeds the tier's own reserve/modules budget when floor is 0
         CHECK(reclaim_keep_free(false, 128 * MiB, 0, 0) == 128 * MiB);
         CHECK(reclaim_keep_free(false, 512 * MiB, 64 * MiB, 0) == 64 * MiB);
+    }
+
     // unified-memory GPU (e.g. GB10 / DGX Spark): GPU VRAM and host RAM share one physical pool, so the RAM tier sees
     // only what remains after the main card's homes + prompt reserve, never duplicates into copies-only, and carves a
     // small pinned RAM LRU cache when experts spill to the file so async reads and VRAM promotion stay active.

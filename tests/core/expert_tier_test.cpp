@@ -886,6 +886,8 @@ int main() {
                             CHECK(compact_h > spill_h);
                             std::printf("expert_tier_test: v8 peer compact ok (compact=%d > spill_uniform=%d homes/layer)\n",
                                         compact_h, spill_h);
+                        }
+                    }
                     // v8 3-class main-card homes (homes_.main > 0): capacity-matched placement, VRAM savings vs uniform
                     // max_b, and capacity-safe home swaps when experts spill to the file (spare_ >= 0).
                     {
