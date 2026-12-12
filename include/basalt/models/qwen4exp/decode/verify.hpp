@@ -112,6 +112,11 @@ struct DecodeEvents {
 };
 DecodeEvents& decode_events();
 
+/// The routed-expert counts of every verifier's zero-doorbell windows, summed into `out` ([n] counts, n = n_layers *
+/// n_expert; they only grow, wrapping at 2^32: a reader takes differences). False when no verifier keeps them. Copied
+/// on a stream of its own, beside any window in flight.
+bool route_tally_read(int64_t n, std::vector<uint32_t>& out);
+
 class Verifier {
 public:
     static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
@@ -151,8 +156,6 @@ public:
     void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
-    /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).
-    void set_main_priority(bool high) { main_high_ = high; }
     /// The peer expert tier the window drives itself (persistent kernel, mapped rings) instead of the pool launching it
     /// per layer.  Before init.
     void set_peer(PeerExperts* peer) { peer_ = peer; }
@@ -508,7 +511,6 @@ public:
 
 private:
     struct WindowRecorder;
-    bool main_high_ = false;
     PeerExperts* peer_ = nullptr;
     std::vector<PeerExperts*> xpeers_;
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
@@ -680,6 +682,9 @@ private:
     bool device_plan_ = false;   // resident-only layers planned on the device
     uint32_t* skip_ = nullptr;   // per group, the ring whose plan the device built (0: the host's)
     unsigned long long* slot_off_d_ = nullptr;   // the slot offsets on the device
+    /// The zero-doorbell graph's routed-expert counts [n_layers * n_expert] (device, ever growing): the plan kernels add
+    /// one per routed entry, the server's expert map reads them (route_tally_read) since the host never sees the routing.
+    uint32_t* tally_ = nullptr;
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
@@ -724,7 +729,8 @@ private:
     cudaStream_t ring_hi_ = nullptr;   // the MoE ring's stream at the greatest priority
     cudaEvent_t ev_ring_ = nullptr, ev_ring_join_ = nullptr;
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
-    cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr;
+    cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
+    cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
