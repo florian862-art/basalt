@@ -233,6 +233,21 @@ int main(int argc, char** argv) {
         check(tuner.scale() < 0.80 && tuner.scale() >= 0.25, "tuner: scales down when peer is slower than main");
         StqPeerTuner frozen(false);
         check(!frozen.observe(80.0, 20.0) && frozen.scale() == 1.0, "tuner: frozen under --reproducible");
+
+        // stq_gemm_slice_rows: never emits a <16-row tail slice when chunk_rows >= 32 and rem > chunk_rows
+        bool all_slices_ok = true;
+        for (const int64_t cr : {256, 512, 1024, 2048}) {
+            for (const int64_t total : {25, 255, 256, 257, 271, 272, 513, 2048, 2049, 2063, 2064, 4111}) {
+                int64_t r0 = 0;
+                while (r0 < total) {
+                    const int nc = stq_gemm_slice_rows(total - r0, cr);
+                    if (nc < 16 || nc > cr) all_slices_ok = false;
+                    r0 += nc;
+                }
+                if (r0 != total) all_slices_ok = false;
+            }
+        }
+        check(all_slices_ok, "slice: every GEMM sub-chunk stays in [16, chunk_rows]");
     }
     // Optional real packs exercise the same offsets and per-expert formats used by the RAM tier.
     for (int i = 1; i < argc; ++i) {

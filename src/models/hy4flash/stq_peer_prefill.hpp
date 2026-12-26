@@ -15,6 +15,14 @@
 
 namespace basalt::models::hy4flash {
 
+/// Sub-chunk row count for an STQ FP16 expert GEMM slice: keeps every slice at least 16 rows (when
+/// `chunk_rows >= 32` and `rem > chunk_rows`) so cuBLAS never drops to a tiny GEMV/SIMT tail kernel whose rounding
+/// differs from the TensorCore GEMM path across cards with different `chunk_rows` budgets.
+inline int stq_gemm_slice_rows(int64_t rem, int64_t chunk_rows) {
+    if (chunk_rows >= 32 && rem > chunk_rows && rem - chunk_rows < 16) return (int) (chunk_rows - 16);
+    return (int) std::min<int64_t>(chunk_rows, rem);
+}
+
 struct StqPeerItem {
     int64_t rows = 0;
     uint64_t bytes = 0;

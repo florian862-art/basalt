@@ -186,8 +186,12 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     assign_rows(other);
     if (sp) assign_rows(peer_list);
 
-    if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
-        err = "cuBLAS stream failed in the STQ prompt";
+    // Zero workspace keeps cuBLAS FP16 expert GEMMs single-pass (split-K = 1): cuBLAS's default workspace enables
+    // split-K > 1 at SM-count- and N-dependent widths, breaking bit identity across asymmetric cards and differing
+    // peer chunk budgets. Must follow cublasSetStream, which resets the handle's workspace pool.
+    if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetWorkspace(blas_, nullptr, 0) != CUBLAS_STATUS_SUCCESS) {
+        err = "cuBLAS stream/workspace setup failed in the STQ prompt";
         return false;
     }
     const float one = 1.0f, zero = 0.0f;
@@ -426,8 +430,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             cudaEventRecord(stq_dq_done_[d], stq_dq_stream_);
             if (staged) cudaEventRecord(staged->done, stq_dq_stream_);
             cudaStreamWaitEvent(st, stq_dq_done_[d], 0);
-            for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
-                const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
+            for (int64_t r0 = 0; r0 < ne;) {
+                const int nc = stq_gemm_slice_rows(ne - r0, kStqChunkRows);
                 const int32_t* chunk_tok = BT.tok + local_off + r0;
                 if (solo_large) {
                     cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
@@ -450,6 +454,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                     err = "the down GEMM failed in the STQ prompt";
                     return false;
                 }
+                r0 += nc;
             }
             cudaEventRecord(stq_dq_free_[d], st);
         }

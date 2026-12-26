@@ -686,8 +686,8 @@ struct StqPeerPrefill::Impl {
             return false;
 
         if (!ck(cudaStreamWaitEvent(comp_st_, dq_ready_ev_[dq], 0), "comp wait dq")) return false;
-        for (int64_t r0 = 0; r0 < e.n; r0 += chunk_rows_) {
-            const int nc = (int) std::min<int64_t>(chunk_rows_, e.n - r0);
+        for (int64_t r0 = 0; r0 < e.n;) {
+            const int nc = stq_gemm_slice_rows(e.n - r0, chunk_rows_);
             const int ob = (int) (out_seq_++ & 1);
             if (!ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
             if (job.use_f16_x)
@@ -708,6 +708,7 @@ struct StqPeerPrefill::Impl {
                 return false;
             }
             if (!queue_out_copy(ob, e.out_off + r0, nc, job)) return false;
+            r0 += nc;
         }
         if (!ck(cudaEventRecord(dq_free_ev_[dq], comp_st_), "record dq_free")) return false;
         return true;
@@ -747,8 +748,11 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaEventRecord(x_on_peer_ev_, copy_st_), "record x_on_peer")) return;
         if (!ck(cudaEventRecord(tok_safe_ev_[tslot], copy_st_), "record tok_safe")) return;
         if (!ck(cudaStreamWaitEvent(comp_st_, x_on_peer_ev_, 0), "comp wait x_on_peer")) return;
-        if (cublasSetStream(blas_, comp_st_) != CUBLAS_STATUS_SUCCESS) {
-            failc("cublasSetStream");
+        // Zero workspace keeps cuBLAS FP16 expert GEMMs single-pass (split-K = 1) matching the main card across
+        // asymmetric SM counts and chunk budgets. Must follow cublasSetStream, which resets the workspace pool.
+        if (cublasSetStream(blas_, comp_st_) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetWorkspace(blas_, nullptr, 0) != CUBLAS_STATUS_SUCCESS) {
+            failc("cublasSetStream/Workspace");
             return;
         }
         bool any_fused = false;
