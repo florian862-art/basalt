@@ -164,7 +164,7 @@ void Session::q8p_mmvq_pair(const DevTensor* a, const DevTensor* b, const void* 
     bk::native_q8_planes_mmvq_segments(a->q8_planes_base, a->q8_planes_total, seg, n_in, ncols, stream_);
 }
 
-// y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
+// y[r] = W x[r] for R rows: a row's product does not depend on the rows beside it, so a batch window runs in one wide launch
 void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
     namespace mmq = basalt::prefill::mmq;
     namespace q8 = basalt::prefill::q8;
@@ -202,8 +202,11 @@ void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n
         }
         return;
     }
-    for (int c0 = 0; c0 < R; c0 += kMaxWindow) {
-        const int nc = std::min(kMaxWindow, R - c0);
+    const size_t row_bytes = bk::native_q8_1_bytes(n_in, 1);
+    const int max_chunk = std::max(kMaxWindow, m_.batch_rows());
+    const int chunk = std::max(1, std::min(max_chunk, (int) (q8_bytes_ / row_bytes)));
+    for (int c0 = 0; c0 < R; c0 += chunk) {
+        const int nc = std::min(chunk, R - c0);
         bk::native_quantize_q8_1(x + (size_t) c0 * n_in, q8_, n_in, nc, stream_);
         if (w->q8_planes) q8p_mmvq(w, q8_, y + (size_t) c0 * n_out, n_in, n_out, nc);
         else bk::native_mmvq(w->type, w->ptr, q8_, y + (size_t) c0 * n_out, n_in, n_out, nc, stream_);

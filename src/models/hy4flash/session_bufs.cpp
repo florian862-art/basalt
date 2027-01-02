@@ -21,8 +21,10 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     for (int l = 0; l < g_.n_layers; ++l) attw = std::max(attw, mla_attend_work_bytes(g_.heads[(size_t) l], max_cells(l), kMaxWindow));
     sc.attw = alloc(attw, ok);
     if (ok) cudaMemset(sc.attw, 0, attw);
-    sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), 1 << 16), ok);
     const int rows = m_.batch_rows();
+    const int q8_in = std::max<int>(16384, std::max<int>((int) g_.n_ff, max_heads_ * (int) g_.v_dim));
+    sc.q8_bytes = std::max<size_t>(bk::native_q8_1_bytes(q8_in, rows), 1 << 16);
+    sc.q8 = alloc(sc.q8_bytes, ok);
     sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, rows), ok);
     sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, rows), ok);
     size_t scr = bk::native_expert_scratch_bytes(rows * kMaxUsed, g_.n_ff_exp);
@@ -148,7 +150,7 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
 
 // The session's pointers into the shared scratch.
 void Session::adopt(Scratch& sc) {
-    iscore_ = sc.iscore; iidx_meta_ = sc.iidx_meta; pos_d_ = sc.pos_d; pos_h_ = sc.pos_h; attw_ = sc.attw; q8_ = sc.q8;
+    iscore_ = sc.iscore; iidx_meta_ = sc.iidx_meta; pos_d_ = sc.pos_d; pos_h_ = sc.pos_h; attw_ = sc.attw; q8_ = sc.q8; q8_bytes_ = sc.q8_bytes;
     xq_n_ = sc.xq_n; ex_xq_ = sc.ex_xq; ex_scr_ = sc.ex_scr; ex_rows_ = sc.ex_rows; ex_plan_ = sc.ex_plan; ex_plan2_ = sc.ex_plan2;
     for (int i = 0; i < 2; ++i) {
         stage_[i].blobs = sc.stage[i].blobs;

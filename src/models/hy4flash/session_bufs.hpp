@@ -150,6 +150,7 @@ struct Scratch {
     float *iscore = nullptr, *ex_rows = nullptr;
     int32_t *iidx_meta = nullptr, *pos_d = nullptr, *pos_h = nullptr, *heads_ids = nullptr, *heads_bounds = nullptr, *bounds_tab = nullptr;
     void *attw = nullptr, *q8 = nullptr, *xq_n = nullptr, *ex_xq = nullptr, *ex_scr = nullptr, *ex_plan = nullptr, *ex_plan2 = nullptr;
+    size_t q8_bytes = 0;
     void *xq1 = nullptr, *xq2 = nullptr;
     // STQ / EXL3 layers (the pack has any): the prompt path's FP16 dequant ring (kStqDqSlots experts in flight: the
     // gate/up rows and the down rows, per slot), its fused-path scratch and plans, its gate/up intermediate, one expert

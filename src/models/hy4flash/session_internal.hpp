@@ -136,6 +136,10 @@ public:
     // (batch_captured false) and replays the card's graphs by row bucket. A window of more rows than a session's own runs on
     // the card's wide buffers, its experts asked of the tier once for all its rows.
     int batch_rows() const override { return m_.batch_rows(); }
+    // a window's cost a row grows with its distinct routed experts (512 experts, 16 active): with routed_experts() and
+    // measured_rounds() serve's DraftCost learns each width's round time and picks per-slot draft shares
+    bool measured_rounds() const override { return true; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     bool split_pipeline_draft_on_stage1() const override { return true; }
     uint64_t adapter_id(const std::string& name, bool& known) const override {
         return adapter::id_of(m_.adapters(), name, known);
@@ -650,6 +654,7 @@ private:
     int32_t *mmq_ident_ = nullptr, *heads_ids_ = nullptr, *heads_bounds_ = nullptr;
     void* xq_n_ = nullptr;   // quant_n
     void *q8_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr, *ex_plan_ = nullptr, *ex_plan2_ = nullptr;
+    size_t q8_bytes_ = 0;
     float* ex_rows_ = nullptr;
     // the STQ / EXL3 prompt path (the card's scratch's, adopt): the FP16 dequant ring, the fused path, the gate/up
     // intermediate, and the stream and events that overlap them
