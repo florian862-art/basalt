@@ -18,20 +18,23 @@ inline constexpr int32_t kMirrorUnknown = INT32_MIN;
 // the next sync then copies both tables whole whatever the host table holds by then.
 inline void mirror_unknown(std::vector<int32_t>& mirror) { std::fill(mirror.begin(), mirror.end(), kMirrorUnknown); }
 
-// Publishes a few changed residency entries as table puts: `want` (the host table, n entries, n even) against
-// `mirror` (what the device tables hold).  `rp.tab` is the residency table, written as the aligned int32 pairs that
-// hold each change; `tp.tab`, when set, is the blob-address table, addr(slot) per changed entry.  Both are built
-// from `want`; the mirror takes the changes once every launch has been accepted, and after a failed launch it is
-// all unknown (mirror_unknown).  Skipped: no change, or more than one put carries (the caller copies the span).
+// Publishes a few changed residency entries in [lo, hi) as table puts: `want` (the host table) against `mirror` (what
+// the device tables hold).  `rp.tab` is the residency table, written as the aligned int32 pairs that hold each change;
+// `tp.tab`, when set, is the blob-address table, addr(slot) per changed entry.  Both are built from `want`; the mirror
+// takes the changes once every launch has been accepted, and after a failed launch it is all unknown (mirror_unknown).
+// Skipped: no change, an odd bound, or more than one put carries (the caller copies the span).
 template <class Addr, class Launch>
 TablePuts publish_table_puts(const int32_t* want, std::vector<int32_t>& mirror, Addr addr,
                              basalt::kernels::DmTablePut& rp, basalt::kernels::DmTablePut& tp,
-                             std::vector<uint32_t>& ch, Launch launch) {
+                             std::vector<uint32_t>& ch, Launch launch, size_t lo = 0,
+                             size_t hi = SIZE_MAX) {
     constexpr size_t kMax = (size_t) basalt::kernels::kDmTablePutMax;
     const size_t n = mirror.size();
+    hi = std::min(hi, n);
+    lo = std::min(lo, hi);
     ch.clear();
-    if (n % 2 != 0) return TablePuts::Skipped;
-    for (size_t i = 0; i < n; ++i)
+    if ((lo % 2) != 0 || (hi % 2) != 0) return TablePuts::Skipped;
+    for (size_t i = lo; i < hi; ++i)
         if (want[i] != mirror[i]) {
             ch.push_back((uint32_t) i);
             if (ch.size() > kMax) return TablePuts::Skipped;

@@ -205,6 +205,43 @@ int main() {
         refresh_cpu_warm_layers(r0.data(), nullptr, {}, L, NE, has_cpu);
         if (!expect(has_cpu == std::vector<uint8_t>({1, 1, 1, 1}), "unknown sentinel conservative")) return 1;
     }
+    {   // stage-scoped [lo, hi): foreign stages' entries (including out-of-range slot ids) are never read or published
+        constexpr size_t kStage0 = 20 * 256;
+        constexpr int32_t kStage1Slots = 512;
+        std::vector<int32_t> init(kEntries, -1);
+        for (size_t i = kStage0; i < kStage0 + (size_t) kStage1Slots; ++i) init[i] = (int32_t) (i - kStage0);
+        Case c(init);
+        // Mutate stage 0 with a slot id far past stage 1's slot table, and mutate two entries inside stage 1.
+        c.want[5] = kStage1Slots + 9000;
+        c.want[kStage0 + 10] = 42;
+        c.want[kStage0 + 11] = -1;
+        bool oob_seen = false;
+        auto stage1_addr = [&](int32_t slot) -> unsigned long long {
+            if (slot >= kStage1Slots) oob_seen = true;
+            return addr(slot);
+        };
+        const TablePuts r = publish_table_puts(
+            c.want.data(), c.mirror, stage1_addr, c.rp, c.tp, c.ch,
+            [&](const DmTablePut& p) { return c.dev.launch(p); }, kStage0, kEntries);
+        if (!expect(r == TablePuts::Published && !oob_seen, "stage-scoped puts touched foreign slots") ||
+            !expect(c.mirror[5] == -1 && c.mirror[kStage0 + 10] == 42 && c.mirror[kStage0 + 11] == -1,
+                    "stage-scoped puts mirror") ||
+            !expect(c.dev.entries(kEntries)[5] == -1 && c.dev.entries(kEntries)[kStage0 + 10] == 42 &&
+                        c.dev.entries(kEntries)[kStage0 + 11] == -1,
+                    "stage-scoped puts device table") ||
+            !expect(c.dev.ptab[kStage0 + 10] == addr(42) && c.dev.ptab[kStage0 + 11] == 0ull,
+                    "stage-scoped puts address table"))
+            return 1;
+        // Another foreign-only mutation must skip without launching or calling addr.
+        const int calls_before = c.dev.calls;
+        c.want[7] = kStage1Slots + 9999;
+        const TablePuts r2 = publish_table_puts(
+            c.want.data(), c.mirror, stage1_addr, c.rp, c.tp, c.ch,
+            [&](const DmTablePut& p) { return c.dev.launch(p); }, kStage0, kEntries);
+        if (!expect(r2 == TablePuts::Skipped && c.dev.calls == calls_before && !oob_seen,
+                    "foreign-only change triggered stage-scoped puts"))
+            return 1;
+    }
     std::printf("verify table puts: ok\n");
     return 0;
 }

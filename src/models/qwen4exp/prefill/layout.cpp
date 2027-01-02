@@ -679,7 +679,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         return false;
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
-        (m.history_copy != nullptr && cudaStreamSynchronize(m.history_copy) != cudaSuccess)) {
+        (m.history_copy != nullptr && cudaStreamSynchronize(m.history_copy) != cudaSuccess) ||
+        (m.dq_s != nullptr && cudaStreamSynchronize(m.dq_s) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
     }

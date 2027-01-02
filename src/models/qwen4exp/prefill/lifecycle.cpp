@@ -41,12 +41,19 @@ void Prefill::release() {
     if (impl_->history_copy) cudaStreamSynchronize(impl_->history_copy);
     impl_->history_busy = false;
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
+    if (impl_->dq_s) cudaStreamSynchronize(impl_->dq_s);
     impl_->peer_stage.release();
     impl_->stager.reset();
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) { cudaEventDestroy(impl_->copied[i]); impl_->copied[i] = nullptr; }
         if (impl_->used[i]) { cudaEventDestroy(impl_->used[i]); impl_->used[i] = nullptr; }
     }
+    for (int i = 0; i < DQ; ++i) {
+        if (impl_->dq_done[i]) { cudaEventDestroy(impl_->dq_done[i]); impl_->dq_done[i] = nullptr; }
+        if (impl_->dq_free[i]) { cudaEventDestroy(impl_->dq_free[i]); impl_->dq_free[i] = nullptr; }
+    }
+    if (impl_->dq_s) { cudaStreamDestroy(impl_->dq_s); impl_->dq_s = nullptr; }
+    impl_->dq_live = false;
     for (int b = 0; b < 2; ++b) {
         free_hand_off_buffer(impl_->hand[b], impl_->hand_pinned[b]);
         if (impl_->ple_copied[b]) { cudaEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }

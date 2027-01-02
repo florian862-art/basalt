@@ -479,10 +479,21 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     }
                 }
             }
-            if ((split_mode || tensor_mode) && exl3) {   // peer decode runs the v8 dispatch; split and tensor have no EXL3 path yet
+            if (tensor_mode && exl3) {   // tensor mode has no EXL3/STQ path yet
                 char msg[224];
-                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts do not run in a layer "
-                                               "split or tensor mode (use --gpu-mode peer instead)",
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts do not run in "
+                                               "tensor mode (use --gpu-mode %s instead)",
+                              (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
+                              basalt::ggml_type_name((uint32_t) f.d_type),
+                              basalt::kernels::cpu::stq_pair_supported(f.gu_type) ? "split or peer" : "peer");
+                return fatal_start_error(msg);
+            }
+            if (split_mode && (basalt::kernels::cpu::exl3_supported(f.gu_type) ||
+                               basalt::kernels::cpu::exl3_supported(f.up_type) ||
+                               basalt::kernels::cpu::exl3_supported(f.d_type))) {
+                char msg[224];
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3 experts do not run in a layer "
+                                               "split (use --gpu-mode peer instead)",
                               (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);

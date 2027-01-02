@@ -141,6 +141,12 @@ bool Prefill::Run::finish() {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    if (m.dq_s != nullptr) {
+        if (const cudaError_t dst = cudaStreamSynchronize(m.dq_s); dst != cudaSuccess) {
+            err = std::string("prefill: expert dequant stream: ") + cudaGetErrorString(dst);
+            return false;
+        }
+    }
     if (ss.kv_disk != nullptr && !ss.kv_disk->wait_async_flush(err)) return false;
     if (!m.sync_history_copy(err)) return false;
     // The drains run at the top of a chunk or layer: after the last layer's work, nothing else would.

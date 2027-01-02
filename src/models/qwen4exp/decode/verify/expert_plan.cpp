@@ -40,11 +40,13 @@ static cudaError_t copy_small(void* dst, const void* src, size_t bytes, cudaStre
 bool Verifier::dm_sync(std::string& err) {
     DecMoe* d = dm_;
     const size_t LE = d->shadow0.size();
+    const size_t lo = g_ != nullptr ? std::min<size_t>((size_t) lb_ * (size_t) g_->n_expert, LE) : 0;
+    const size_t hi = g_ != nullptr ? std::min<size_t>((size_t) (le_ < 0 ? g_->n_layers : le_) * (size_t) g_->n_expert, LE) : LE;
     auto span = [&](const int32_t* now, std::vector<int32_t>& sh, size_t& a, size_t& b) {
-        a = LE; b = 0;
-        if (std::memcmp(now, sh.data(), LE * 4) == 0) return false;
-        for (size_t i = 0; i < LE; ++i)
-            if (now[i] != sh[i]) { if (a == LE) a = i; b = i + 1; }
+        a = hi; b = lo;
+        if (hi <= lo || std::memcmp(now + lo, sh.data() + lo, (hi - lo) * 4) == 0) return false;
+        for (size_t i = lo; i < hi; ++i)
+            if (now[i] != sh[i]) { if (a == hi) a = i; b = i + 1; }
         if (a < b) std::memcpy(sh.data() + a, now + a, (b - a) * 4);
         return a < b;
     };
@@ -59,9 +61,10 @@ bool Verifier::dm_sync(std::string& err) {
     int32_t* const pin_res1 = (int32_t*) (pin + (pin ? (size_t) LE * 12 : 0));
     unsigned long long* const pin_ptab1 = (unsigned long long*) (pin + (pin ? (size_t) LE * 16 : 0));
     auto slot_addr0 = [&](int32_t slot) {
-        return slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
-                                                                                    : (size_t) slot * hits_.blob))
-                         : 0ull;
+        if (slot < 0) return 0ull;
+        if (hits_.slot_off != nullptr && (int64_t) slot >= hits_.n_slots) return 0ull;
+        return (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
+                                                                        : (size_t) slot * hits_.blob));
     };
     std::vector<uint32_t>& ch = d->put_i;
     std::vector<int32_t> file_res;
@@ -75,9 +78,9 @@ bool Verifier::dm_sync(std::string& err) {
                     return true;
             return false;
         };
-        file_res.resize(LE);
+        file_res.assign(LE, -1);
         const int64_t ne = g_->n_expert;
-        for (size_t i = 0; i < LE; ++i) {
+        for (size_t i = lo; i < hi; ++i) {
             const int32_t v = hits_.h_res[i];
             if (v >= 0) {
                 file_res[i] = v;
@@ -95,7 +98,7 @@ bool Verifier::dm_sync(std::string& err) {
     }
     // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
     // window's stream, in place of copies of the span between the first and the last.
-    const bool moved0 = std::memcmp(h_res0, d->shadow0.data(), LE * 4) != 0;
+    const bool moved0 = hi > lo && std::memcmp(h_res0 + lo, d->shadow0.data() + lo, (hi - lo) * 4) != 0;
     bool res_changed = moved0;
     bool put0 = false;
     if (moved0) {
@@ -106,7 +109,8 @@ bool Verifier::dm_sync(std::string& err) {
         const TablePuts r = publish_table_puts(h_res0, d->shadow0, slot_addr0, rp, tp, ch,
                                                [&](const basalt::kernels::DmTablePut& p) {
                                                    return basalt::kernels::dec_moe_table_put(p, cs_);
-                                               });
+                                               },
+                                               lo, hi);
         if (r == TablePuts::Failed) {
             err = "verify: device-planned MoE residency update";
             return false;

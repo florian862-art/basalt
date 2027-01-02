@@ -99,8 +99,8 @@ bool Verifier::dm_init(std::string& err) {
         // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
         // joins when a peer card is present.
         else if (split && !peers && f.n_ff != 640) why = "an expert format the kernels do not cover";
-        // mixed-rate EXL3/STQ layers (v8 descriptors) have no peer device product yet
-        else if (peers && f.gu_act == basalt::kernels::cpu::kNativeActF32 &&
+        // mixed-rate EXL3/STQ layers (v8 descriptors) stay host-planned beside a peer or in a layer split
+        else if ((peers || split) && f.gu_act == basalt::kernels::cpu::kNativeActF32 &&
                  (lay.has_per_expert(l) || !basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)))
             why = "mixed-rate EXL3/STQ layers stay on the host-planned tail";
     }
@@ -186,7 +186,8 @@ bool Verifier::dm_init(std::string& err) {
             return false;
         };
         int64_t n_file = 0, n_off = 0;
-        for (int64_t i = 0; i < LE; ++i) {
+        const int64_t lo = lb_ * g.n_expert, hi = layer_end * g.n_expert;
+        for (int64_t i = lo; i < hi; ++i) {
             if (hits_.h_res[i] >= 0 || peer_holds(i)) continue;
             ++n_off;
             const int64_t l = i / g.n_expert, e = i % g.n_expert;
