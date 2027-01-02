@@ -373,6 +373,24 @@ class ThinkingBudget(unittest.TestCase):
             dense.token(tok, reasoning)
             self.assertEqual(sparse.looping(256), dense.looping(256), f"mismatch at step {step}")
 
+    def test_repeated_token_runs_with_separators(self):
+        from serve.service_think import ThinkWatch
+        # 255 identical tokens + varying separator never triggers the single-token run (255 < 256) or a passage loop.
+        varying = ThinkWatch()
+        for i in range(10):
+            for t in [0] * 255 + [1000 + i]:
+                varying.token(t, True)
+                self.assertEqual(varying.looping(256), "")
+        # 255 identical tokens + fixed separator forms a 256-token passage and triggers at exact token 2,048 (8th copy).
+        fixed = ThinkWatch()
+        fired_at = None
+        for step, t in enumerate(([0] * 255 + [999]) * 8, 1):
+            fixed.token(t, True)
+            if fixed.looping(256):
+                fired_at = (step, fixed.looping(256))
+                break
+        self.assertEqual(fired_at, (2048, "repeated a passage of 256 tokens 8 times"))
+
     def test_a_long_repeated_passage_ends_the_thinking_and_delivers_the_answer(self):
         passage = "Paragraph check: verifying every single detail of the calculation step by step. "  # 80 bytes
         self.engine.THOUGHT = "Intro. " + passage * 12
