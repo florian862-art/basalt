@@ -87,6 +87,46 @@ and tool messages; do not set it to the model's theoretical maximum. Do not comm
 on a public interface. Use the [community preset](../community.md) to share comparable throughput numbers rather than
 quoting tokens per second from a short chat.
 
+## Qwen4 on one 16 GB card with 32 GB RAM (Windows)
+
+For the published NVFP4 pack from the [Qwen4 guide](../models/qwen4-35b-a3b.md#pack), use an SSD for the model
+and start with a single slot. Unlike `--ple-io ram`, `direct` leaves the large n-gram embedding table on the SSD
+([memory and cards](../models/qwen4-35b-a3b.md#memory-and-cards)). Save the example as `basalt_qwen4.json` beside
+`Qwen4-35B-A3B-NVFP4.basalt`:
+
+```json
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      "max-context": 131072,
+      "kv": "int8",
+      "ple-io": "direct",
+      "max-running": 1,
+      "ram-reserve-mib": 6144,
+      "checkpoint-pool-mib": 1024,
+      "resident-budget-gib": 4,
+      "vision": "dynamic"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "max-loaded-models": 1
+  }
+}
+```
+
+The settings request a 4 GiB cap for resident experts, a 6,144 MiB system RAM reservation and a 1,024 MiB checkpoint pool.
+The engine and Windows also need memory for other work. These are starting values, not a fit guarantee. Omit `vision` for text-only use.
+Keep other GPU-heavy work closed; reduce `max-context` if the model does not fit. The model's full context is not the
+configured 128K window. For API-key-file startup and an agent provider, follow the Glimmer example above, substituting
+this configuration file, the `qwen4-35b-a3b` alias and context length 131072. Check the server-advertised limit before
+setting the client context.
+
 ## A GPU and a smaller second card (peer expert tier)
 
 Like the first, with `"gpu": "0,1"`, `"gpu-mode": "peer"` and `"vision": 1`, which runs the image encoder on the second card too.
