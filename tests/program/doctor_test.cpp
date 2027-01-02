@@ -64,16 +64,18 @@ int main() {
         check(check_wsl("Linux").text.empty() && check_wsl("Windows").text.empty(), "Linux and Windows: no line");
     }
     {
-        const Finding kho = check_kho_cma(6822002688ull, true);
-        check(!kho.problem && kho.warn && kho.id == "kho_cma" && has(kho.text, "6.4 GiB") &&
-                  has(kho.text, "if KHO scratch is enabled") && has(kho.text, "kho=off"),
-              "unaccounted MIGRATE_CMA (>= 256 MiB, CmaTotal=0): conditional warning with kho=off check");
-        check(check_kho_cma((256ull << 20) - 1, true).text.empty(),
-              "unaccounted CMA at 256 MiB - 1 B: no warning");
-        const Finding exact = check_kho_cma(256ull << 20, true);
-        check(!exact.problem && exact.warn && exact.id == "kho_cma",
-              "unaccounted CMA at exact 256 MiB boundary: warning");
-        check(check_kho_cma(16ull << 30, false).text.empty(), "normal accounted CMA (CmaTotal>0): no warning");
+        check(check_kho_cma(0, false).text.empty(), "no CMA: no line");
+        check(check_kho_cma(0, true).text.empty(), "zero unaccounted CMA: no line");
+        check(check_kho_cma(200, true).text.empty(), "small unaccounted CMA (< 256 MiB): no line");
+        check(check_kho_cma(255, true).text.empty(), "unaccounted CMA one MiB below the threshold: no line");
+        check(check_kho_cma(4096, false).text.empty(), "explicit CmaTotal > 0 (accounted): no KHO warning");
+        const Finding at = check_kho_cma(256, true);
+        check(!at.problem && at.warn && at.id == "cma" && has(at.text, "kho=off"),
+              "unaccounted CMA at the exact 256 MiB threshold: warning naming kho=off");
+        const Finding f = check_kho_cma(6144, true);
+        check(!f.problem && f.warn && f.id == "cma" && has(f.text, "6.0 GiB") && has(f.text, "CmaTotal 0") &&
+                  has(f.text, "if KHO scratch is enabled") && has(f.text, "kho=off"),
+              "unaccounted CMA >= 256 MiB with CmaTotal 0: warning with conditional kho=off advice");
     }
     {
         const Finding f = check_video("FFmpeg 8 (libavformat 62.3.100)", "/usr/lib/libavformat.so.62", "");
@@ -133,6 +135,11 @@ int main() {
         MachineReport no_video;
         no_video.findings = {check_video("", "", "no FFmpeg libraries found")};
         check(has(machine_json(no_video), "{\"id\":\"video\",\"status\":\"warn\""), "json: video off is a warn check");
+        MachineReport kho_cma;
+        kho_cma.findings = {check_kho_cma(6144, true)};
+        check(has(machine_json(kho_cma), "{\"id\":\"cma\",\"status\":\"warn\"") &&
+                  has(machine_json(kho_cma), "kho=off"),
+              "json: unaccounted CMA is a warn check");
     }
     return failures != 0;
 }

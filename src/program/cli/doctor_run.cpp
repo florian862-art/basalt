@@ -99,9 +99,9 @@ MachineReport machine_report() {
     {
         basalt::platform::HostMemory hm;
         (void) basalt::platform::host_available_memory(hm);
-        if (Finding k = check_kho_cma((unsigned long long) std::max(hm.cma_total, hm.cma_free), hm.cma_unaccounted);
-            !k.text.empty())
-            r.findings.push_back(k);
+        if (Finding w = check_kho_cma((unsigned long long) (std::max(hm.cma_total, hm.cma_free) >> 20), hm.cma_unaccounted);
+            !w.text.empty())
+            r.findings.push_back(w);
     }
     return r;
 }
